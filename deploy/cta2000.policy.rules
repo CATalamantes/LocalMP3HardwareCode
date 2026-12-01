@@ -1,0 +1,13 @@
+// Install only after review as /etc/polkit-1/rules.d/49-cta2000.rules.
+// Explicit action IDs, one local service user, and no blanket root privileges.
+polkit.addRule(function(action, subject) {
+  var allowed = [
+    'org.freedesktop.NetworkManager.wifi.scan',
+    'org.freedesktop.NetworkManager.network-control',
+    'org.freedesktop.NetworkManager.settings.modify.own',
+    'org.freedesktop.NetworkManager.settings.modify.system',
+    'org.freedesktop.NetworkManager.checkpoint-rollback'
+  ];
+  if (subject.user == 'radxa' && allowed.indexOf(action.id) >= 0)
+    return polkit.Result.YES;
+});
