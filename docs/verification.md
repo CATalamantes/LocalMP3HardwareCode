@@ -1,5 +1,9 @@
 # Verification — December 1, 2026
 
+## Physical BLE lifecycle correction
+
+The owner confirmed the earlier revision builds and runs on the Radxa and Wi-Fi discovery works, but reported recurring BlueZ Busy errors and missing BLE discovery. See [BLE lifecycle fixes](ble-lifecycle-fixes.md) for the current implementation, local evidence, repository outputs and physical acceptance procedure. Successful prior mocks did not establish radio compatibility.
+
 ## Discovery correction verification
 
 See [discovery fixes](discovery-fixes.md) for the current changes, root causes, modified files, owner-run update and physical checks. The table below describes the earlier integration baseline; its debug build and physical-environment statements are historical. The owner subsequently built and deployed that baseline on Debian 12 ARM64. The discovery correction itself has only been built locally.

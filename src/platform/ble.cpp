@@ -1,6 +1,8 @@
 #include "linux.hpp"
 #include "networking/server.hpp"
+#include <deque>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 namespace cta {
@@ -26,90 +28,38 @@ struct Ble {
   std::string adapter, candidate, bluez_owner;
   std::map<std::string, std::string> incoming, responses, enrollment;
   std::map<std::string, size_t> cursor;
-  bool enrollment_active = false;
-  std::string session;
-  void status(const std::string &phase) {
-    write_private(config.at("enrollment_file").get<std::string>() + ".status",
-                  Json({{"session", session}, {"phase", phase}}).dump());
-    std::cerr << "BLE enrollment: " << phase << "\n";
-  }
-  void set_adapter(const char *property, GVariant *value) {
-    auto *r = dbus_call(
-        platform.bus(), "org.bluez", adapter.c_str(),
-        "org.freedesktop.DBus.Properties", "Set",
-        g_variant_new("(ssv)", "org.bluez.Adapter1", property, value));
-    g_variant_unref(r);
-  }
-  bool refreshing = false, advertisement_dirty = false;
-  void refresh_advertisement() {
-    if (refreshing || !advertisement_dirty)
-      return;
-    refreshing = true;
-    advertisement_dirty = false;
-    g_dbus_connection_call(
-        platform.bus(), "org.bluez", adapter.c_str(),
-        "org.bluez.LEAdvertisingManager1", "UnregisterAdvertisement",
-        g_variant_new("(o)", "/com/cta2000/advertisement"), nullptr,
-        G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
-        [](GObject *source, GAsyncResult *result, gpointer data) {
-          auto *b = static_cast<Ble *>(data);
-          GError *error = nullptr;
-          auto *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source),
-                                                      result, &error);
-          if (reply)
-            g_variant_unref(reply);
-          if (error) {
-            auto *name = g_dbus_error_get_remote_error(error);
-            std::cerr << "BLE advertisement unregister: "
-                      << (name ? name : "D-Bus failure") << "\n";
-            g_free(name);
-            g_error_free(error);
-          }
-          GVariantBuilder options;
-          g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
-          g_dbus_connection_call(
-              b->platform.bus(), "org.bluez", b->adapter.c_str(),
-              "org.bluez.LEAdvertisingManager1", "RegisterAdvertisement",
-              g_variant_new("(o@a{sv})", "/com/cta2000/advertisement",
-                            g_variant_builder_end(&options)),
-              nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
-              [](GObject *object, GAsyncResult *result, gpointer data) {
-                auto *b = static_cast<Ble *>(data);
-                GError *error = nullptr;
-                auto *reply = g_dbus_connection_call_finish(
-                    G_DBUS_CONNECTION(object), result, &error);
-                if (reply)
-                  g_variant_unref(reply);
-                b->refreshing = false;
-                if (error) {
-                  auto *name = g_dbus_error_get_remote_error(error);
-                  std::cerr << "BLE advertisement refresh failed: "
-                            << (name ? name : "D-Bus failure") << "\n";
-                  g_free(name);
-                  g_error_free(error);
-                  b->advertisement_dirty = true;
-                } else
-                  std::cerr << "BLE advertisement refreshed\n";
-              },
-              b);
-        },
-        this);
-  }
-  void sync_window() {
-    bool open = window();
-    if (open == enrollment_active) {
-      refresh_advertisement();
-      return;
+  static constexpr auto UUID = "672ba7a0-28b1-4ab8-b94f-0551354fce00";
+  static constexpr auto ADV = "/com/cta2000/advertisement";
+  struct Operation {
+    std::string path, interface, method;
+    Json value;
+  };
+  std::deque<Operation> operations;
+  bool enrollment_active = false, desired_open = false, transitioning = false;
+  bool agent_registered = false, gatt_registered = false, gatt_verified = false,
+       advertised = false;
+  bool cleanup = false, halted = false, ready = false, gate_held = false,
+       reset_gatt = false;
+  bool advertisement_uncertain = false, gatt_uncertain = false,
+       agent_uncertain = false;
+  unsigned recoveries = 0;
+  unsigned generation = 0, attempt = 0;
+  int64_t waiting_since = 0;
+  std::string session, phase, last_error;
+  void status(const std::string &next, const std::string &detail = "") {
+    phase = next;
+    try {
+      write_private(
+          config.at("enrollment_file").get<std::string>() + ".status",
+          Json({{"session", session}, {"phase", next}, {"detail", detail}})
+              .dump());
+    } catch (...) {
+      std::cerr << "BLE: could not write private enrollment status\n";
     }
-    set_adapter("DiscoverableTimeout", g_variant_new_uint32(open ? 120 : 0));
-    set_adapter("PairableTimeout", g_variant_new_uint32(open ? 120 : 0));
-    set_adapter("Pairable", g_variant_new_boolean(open));
-    set_adapter("Discoverable", g_variant_new_boolean(open));
-    advertisement_dirty = true;
-    refresh_advertisement();
-    enrollment_active = open;
-    std::cerr << "BLE discoverability=" << (open ? "on" : "off")
-              << ", pairability=" << (open ? "on" : "off") << "\n";
+    std::cerr << "BLE enrollment: " << next;
+    if (!detail.empty())
+      std::cerr << " (" << detail << ")";
+    std::cerr << "\n";
   }
   bool window() {
     try {
@@ -122,13 +72,507 @@ struct Ble {
           session = id;
           candidate.clear();
           enrollment.clear();
-          status("window_open");
+          halted = false;
+          recoveries = 0;
+          status("preparing");
         }
       }
       return open;
     } catch (...) {
       return false;
     }
+  }
+  using Completion = std::function<void(GVariant *, GError *)>;
+  void request(const std::string &path, const std::string &interface,
+               const std::string &method, GVariant *args, Completion complete) {
+    struct Pending {
+      Ble *ble;
+      unsigned generation;
+      Completion complete;
+    };
+    auto *pending = new Pending{this, generation, std::move(complete)};
+    g_dbus_connection_call(
+        platform.bus(), bluez_owner.c_str(), path.c_str(), interface.c_str(),
+        method.c_str(), args, nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
+        [](GObject *source, GAsyncResult *result, gpointer data) {
+          std::unique_ptr<Pending> pending(static_cast<Pending *>(data));
+          GError *error = nullptr;
+          auto *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source),
+                                                      result, &error);
+          if (pending->generation == pending->ble->generation) {
+            try {
+              pending->complete(reply, error);
+            } catch (const std::exception &) {
+              pending->ble->failed("invalid BlueZ lifecycle response", false);
+            }
+          }
+          if (reply)
+            g_variant_unref(reply);
+          if (error)
+            g_error_free(error);
+        },
+        pending);
+  }
+  void later(unsigned delay, std::function<void()> work) {
+    struct Timer {
+      Ble *ble;
+      unsigned generation;
+      std::function<void()> work;
+    };
+    g_timeout_add_full(
+        G_PRIORITY_DEFAULT, delay,
+        [](gpointer data) -> gboolean {
+          auto *timer = static_cast<Timer *>(data);
+          if (timer->generation == timer->ble->generation)
+            timer->work();
+          return G_SOURCE_REMOVE;
+        },
+        new Timer{this, generation, std::move(work)},
+        [](gpointer data) { delete static_cast<Timer *>(data); });
+  }
+  void release_gate() {
+    if (gate_held) {
+      platform.bluetooth_gate->store(false);
+      gate_held = false;
+    }
+  }
+  void failed(const std::string &reason, bool retryable) {
+    auto label = operations.empty()
+                     ? std::string("lifecycle")
+                     : operations.front().interface + "." +
+                           operations.front().method +
+                           (operations.front().value.is_null()
+                                ? ""
+                                : "=" + operations.front().value.dump());
+    std::cerr << "BLE " << label << " attempt " << attempt
+              << " failed: " << reason << "\n";
+    if (retryable && attempt < 3) {
+      later(attempt == 1 ? 250 : 1000, [this] { execute(); });
+      return;
+    }
+    last_error = label + ": " + reason;
+    ready = enrollment_active = false;
+    candidate.clear();
+    if (!cleanup) {
+      status("failed", last_error);
+      try {
+        write_private(config.at("enrollment_file"), "{}");
+      } catch (...) {
+      }
+      operations.clear();
+      cleanup = true;
+      if (adapter.empty()) {
+        finish();
+        return;
+      }
+      if (advertised || advertisement_uncertain)
+        operations.push_back({adapter, "org.bluez.LEAdvertisingManager1",
+                              "UnregisterAdvertisement", nullptr});
+      operations.push_back(
+          {adapter, "org.bluez.Adapter1", "Discoverable", false});
+      operations.push_back({adapter, "org.bluez.Adapter1", "Pairable", false});
+      // Keep bonded BLE recovery if the GATT application is still present.
+      if (gatt_verified)
+        operations.push_back({adapter, "org.bluez.LEAdvertisingManager1",
+                              "RegisterAdvertisement", nullptr});
+      attempt = 0;
+      execute();
+    } else {
+      operations.pop_front();
+      status("cleanup_failed", last_error);
+      attempt = 0;
+      if (operations.empty())
+        finish();
+      else
+        execute();
+    }
+  }
+  bool error(GError *error) {
+    if (!error)
+      return false;
+    auto *raw = g_dbus_error_get_remote_error(error);
+    std::string name = raw ? raw : "D-Bus transport failure";
+    g_free(raw);
+    // These calls carry only BlueZ adapter/registration arguments, no secrets.
+    std::string detail = name + ": " + error->message;
+    bool transient =
+        name.find("Busy") != std::string::npos ||
+        name.find("InProgress") != std::string::npos ||
+        (name.find("Failed") != std::string::npos &&
+         detail.find("Busy") != std::string::npos) ||
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
+        g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY) ||
+        g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMEOUT);
+    failed(detail, transient);
+    return true;
+  }
+  void done() {
+    operations.pop_front();
+    attempt = 0;
+    if (operations.empty())
+      finish();
+    else
+      execute();
+  }
+  void finish() {
+    if (!cleanup && (!gatt_verified || !advertised || !agent_registered)) {
+      failed("registration was lost before BLE readiness", false);
+      return;
+    }
+    transitioning = false;
+    release_gate();
+    if (cleanup) {
+      halted = true;
+      cleanup = false;
+      if (phase != "cleanup_failed")
+        status("failed", last_error);
+      return;
+    }
+    ready = true;
+    enrollment_active = desired_open;
+    std::cerr << "BLE ready: GATT UUID=" << UUID
+              << ", advertisement registered, enrollment=" << enrollment_active
+              << "\n";
+    if (enrollment_active && window())
+      status("ready");
+    else if (phase != "credentials_delivered" && phase != "failed" &&
+             phase != "cleanup_failed" && !session.empty())
+      status("closed");
+    sync_window();
+  }
+  void property(Operation op) {
+    request(
+        op.path, "org.freedesktop.DBus.Properties", "Get",
+        g_variant_new("(ss)", "org.bluez.Adapter1", op.method.c_str()),
+        [this, op](GVariant *reply, GError *err) {
+          if (error(err))
+            return;
+          if (variant_json(reply)[0] == op.value) {
+            done();
+            return;
+          }
+          GVariant *value =
+              op.value.is_boolean()
+                  ? g_variant_new_boolean(op.value.get<bool>())
+                  : g_variant_new_uint32(op.value.get<uint32_t>());
+          request(
+              op.path, "org.freedesktop.DBus.Properties", "Set",
+              g_variant_new("(ssv)", "org.bluez.Adapter1", op.method.c_str(),
+                            value),
+              [this, op](GVariant *, GError *err) {
+                if (error(err))
+                  return;
+                request(
+                    op.path, "org.freedesktop.DBus.Properties", "Get",
+                    g_variant_new("(ss)", "org.bluez.Adapter1",
+                                  op.method.c_str()),
+                    [this, op](GVariant *reply, GError *err) {
+                      if (error(err))
+                        return;
+                      if (variant_json(reply)[0] != op.value) {
+                        failed(
+                            "adapter readback has not reached requested value",
+                            true);
+                        return;
+                      }
+                      done();
+                    });
+              });
+        });
+  }
+  void execute() {
+    if (operations.empty()) {
+      finish();
+      return;
+    }
+    ++attempt;
+    auto op = operations.front();
+    if (op.interface == "org.bluez.Adapter1") {
+      property(op);
+      return;
+    }
+    // A timed-out registration may have succeeded in BlueZ. Remove only our
+    // own object before retrying; AlreadyExists is not readiness evidence.
+    bool uncertain = op.method == "RegisterAdvertisement"
+                         ? advertisement_uncertain
+                     : op.method == "RegisterApplication" ? gatt_uncertain
+                     : op.method == "RegisterAgent"       ? agent_uncertain
+                                                          : false;
+    if (uncertain) {
+      auto unregister =
+          op.method == "RegisterAdvertisement" ? "UnregisterAdvertisement"
+          : op.method == "RegisterApplication" ? "UnregisterApplication"
+                                               : "UnregisterAgent";
+      auto path = op.method == "RegisterAdvertisement" ? ADV
+                  : op.method == "RegisterApplication" ? ROOT
+                                                       : "/com/cta2000/agent";
+      request(op.path, op.interface, unregister, g_variant_new("(o)", path),
+              [this, op](GVariant *, GError *err) {
+                bool absent = false;
+                if (err) {
+                  auto *raw = g_dbus_error_get_remote_error(err);
+                  absent =
+                      raw && std::string(raw) == "org.bluez.Error.DoesNotExist";
+                  g_free(raw);
+                }
+                if (!absent && error(err))
+                  return;
+                if (op.method == "RegisterAdvertisement") {
+                  advertisement_uncertain = false;
+                  advertised = false;
+                }
+                if (op.method == "RegisterApplication") {
+                  gatt_uncertain = false;
+                  gatt_registered = false;
+                  gatt_verified = false;
+                }
+                if (op.method == "RegisterAgent") {
+                  agent_uncertain = false;
+                  agent_registered = false;
+                }
+                --attempt;
+                execute();
+              });
+      return;
+    }
+    GVariant *args = nullptr;
+    if (op.method == "GetManagedObjects") {
+      request("/", op.interface, op.method, nullptr,
+              [this](GVariant *reply, GError *err) {
+                if (error(err))
+                  return;
+                auto objects = variant_json(reply)[0];
+                adapter.clear();
+                for (auto &[path, interfaces] : objects.items())
+                  if (interfaces.contains("org.bluez.GattManager1") &&
+                      interfaces.contains("org.bluez.LEAdvertisingManager1")) {
+                    adapter = path;
+                    break;
+                  }
+                if (adapter.empty()) {
+                  failed("no GATT/advertising-capable adapter", false);
+                  return;
+                }
+                operations.pop_front();
+                attempt = 0;
+                prepare();
+              });
+      return;
+    }
+    if (op.method == "VerifyGatt") {
+      request(
+          adapter, "org.freedesktop.DBus.Properties", "Get",
+          g_variant_new("(ss)", "org.bluez.Adapter1", "UUIDs"),
+          [this](GVariant *reply, GError *err) {
+            if (error(err))
+              return;
+            auto uuids = variant_json(reply)[0];
+            if (std::find(uuids.begin(), uuids.end(), UUID) == uuids.end()) {
+              failed(
+                  "registered service UUID is absent from active GATT database",
+                  true);
+              return;
+            }
+            gatt_verified = true;
+            done();
+          });
+      return;
+    }
+    if (op.method == "RegisterAgent")
+      args = g_variant_new("(os)", "/com/cta2000/agent", "DisplayOnly");
+    else if (op.method == "RequestDefaultAgent")
+      args = g_variant_new("(o)", "/com/cta2000/agent");
+    else if (op.method == "UnregisterAdvertisement")
+      args = g_variant_new("(o)", ADV);
+    else if (op.method == "UnregisterApplication")
+      args = g_variant_new("(o)", ROOT);
+    else {
+      GVariantBuilder options;
+      g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
+      args = g_variant_new("(o@a{sv})",
+                           op.method == "RegisterApplication" ? ROOT : ADV,
+                           g_variant_builder_end(&options));
+    }
+    if (op.method == "RegisterAdvertisement")
+      advertisement_uncertain = true;
+    if (op.method == "RegisterApplication")
+      gatt_uncertain = true;
+    if (op.method == "RegisterAgent")
+      agent_uncertain = true;
+    request(op.path, op.interface, op.method, args,
+            [this, op](GVariant *, GError *err) {
+              // Idempotent cleanup only; AlreadyExists is not registration
+              // proof.
+              if (err && (op.method == "UnregisterAdvertisement" ||
+                          op.method == "UnregisterApplication")) {
+                auto *raw = g_dbus_error_get_remote_error(err);
+                std::string name = raw ? raw : "";
+                g_free(raw);
+                if (name == "org.bluez.Error.DoesNotExist") {
+                  if (op.method == "UnregisterAdvertisement") {
+                    advertised = false;
+                    advertisement_uncertain = false;
+                  } else {
+                    reset_gatt = false;
+                    gatt_uncertain = false;
+                  }
+                  done();
+                  return;
+                }
+              }
+              if (error(err))
+                return;
+              if (op.method == "RegisterAgent") {
+                agent_registered = true;
+                agent_uncertain = false;
+              }
+              if (op.method == "RegisterApplication") {
+                gatt_registered = true;
+                gatt_uncertain = false;
+              }
+              if (op.method == "UnregisterApplication") {
+                gatt_registered = false;
+                reset_gatt = false;
+                gatt_uncertain = false;
+              }
+              if (op.method == "RegisterAdvertisement") {
+                advertised = true;
+                advertisement_uncertain = false;
+              }
+              if (op.method == "UnregisterAdvertisement") {
+                advertised = false;
+                advertisement_uncertain = false;
+              }
+
+              done();
+            });
+  }
+  void prepare() {
+    if (!agent_registered)
+      operations.push_back(
+          {"/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", nullptr});
+    operations.push_back({"/org/bluez", "org.bluez.AgentManager1",
+                          "RequestDefaultAgent", nullptr});
+    if (reset_gatt)
+      operations.push_back({adapter, "org.bluez.GattManager1",
+                            "UnregisterApplication", nullptr});
+    if (!gatt_registered)
+      operations.push_back(
+          {adapter, "org.bluez.GattManager1", "RegisterApplication", nullptr});
+    operations.push_back(
+        {adapter, "org.bluez.GattManager1", "VerifyGatt", nullptr});
+    if (advertised)
+      operations.push_back({adapter, "org.bluez.LEAdvertisingManager1",
+                            "UnregisterAdvertisement", nullptr});
+    // Timeout writes while Discoverable=true trigger hidden asynchronous mode
+    // changes in BlueZ 5.66. Configure timeouts only after verified shutdown.
+    operations.push_back(
+        {adapter, "org.bluez.Adapter1", "Discoverable", false});
+    if (desired_open) {
+      operations.push_back(
+          {adapter, "org.bluez.Adapter1", "PairableTimeout", 120});
+      operations.push_back(
+          {adapter, "org.bluez.Adapter1", "DiscoverableTimeout", 120});
+    }
+    operations.push_back(
+        {adapter, "org.bluez.Adapter1", "Pairable", desired_open});
+    if (desired_open)
+      operations.push_back(
+          {adapter, "org.bluez.Adapter1", "Discoverable", true});
+    operations.push_back({adapter, "org.bluez.LEAdvertisingManager1",
+                          "RegisterAdvertisement", nullptr});
+    execute();
+  }
+  void sync_window() {
+    bool open = window();
+    if (transitioning || halted)
+      return;
+    if (bluez_owner.empty()) {
+      if (open) {
+        halted = true;
+        status("failed", "BlueZ is unavailable; enrollment was not prepared");
+        try {
+          write_private(config.at("enrollment_file"), "{}");
+        } catch (...) {
+        }
+      }
+      return;
+    }
+    if (ready && open == enrollment_active)
+      return;
+    bool expected = false;
+    if (!platform.bluetooth_gate->compare_exchange_strong(expected, true)) {
+      if (!waiting_since)
+        waiting_since = now_ms();
+      if (now_ms() - waiting_since > 20000) {
+        halted = true;
+        status("failed",
+               "Bluetooth audio operation did not finish within 20 seconds");
+        try {
+          write_private(config.at("enrollment_file"), "{}");
+        } catch (...) {
+        }
+      }
+      return;
+    }
+    waiting_since = 0;
+    gate_held = true;
+    transitioning = true;
+    desired_open = open;
+    ready = false;
+    cleanup = false;
+    attempt = 0;
+    operations.clear();
+    operations.push_back({"/", "org.freedesktop.DBus.ObjectManager",
+                          "GetManagedObjects", nullptr});
+    execute();
+  }
+  void lost(const std::string &reason) {
+    ++generation;
+    operations.clear();
+    transitioning = false;
+    ready = false;
+    enrollment_active = false;
+    candidate.clear();
+    enrollment.clear();
+    agent_registered = gatt_registered = gatt_verified = advertised = false;
+    reset_gatt = false;
+    advertisement_uncertain = gatt_uncertain = agent_uncertain = false;
+    recoveries = 0;
+    release_gate();
+    halted = false;
+    if (!session.empty()) {
+      status("failed", reason);
+      try {
+        write_private(config.at("enrollment_file"), "{}");
+      } catch (...) {
+      }
+    }
+  }
+  void recover(const std::string &reason, bool missing_gatt) {
+    if (halted || transitioning)
+      return;
+    ++generation;
+    ready = false;
+    candidate.clear();
+    enrollment.clear();
+    if (!session.empty()) {
+      status("failed", reason);
+      try {
+        write_private(config.at("enrollment_file"), "{}");
+      } catch (...) {
+      }
+    }
+    if (++recoveries > 3) {
+      halted = true;
+      status("failed", "registration recovery budget exhausted: " + reason);
+      return;
+    }
+    if (missing_gatt) {
+      gatt_registered = gatt_verified = false;
+      reset_gatt = true;
+    }
+    sync_window();
   }
   std::string address(const std::string &path) {
     auto *value = dbus_property(platform.bus(), "org.bluez", path.c_str(),
@@ -140,6 +584,7 @@ struct Ble {
   void close_window() {
     write_private(config.at("enrollment_file"), "{}");
     candidate.clear();
+    enrollment_active = true; // force the asynchronous closed transition
     sync_window();
   }
   GVariant *property(const char *path, const char *iface, const char *name) {
@@ -226,11 +671,20 @@ struct Ble {
       return;
     }
     if (!strcmp(iface, "org.bluez.LEAdvertisement1")) {
+      // An expected unregister owns this transition; otherwise recover once.
+      advertised = false;
+      if (!transitioning)
+        recover("advertisement released by BlueZ", false);
       g_dbus_method_invocation_return_value(invocation, nullptr);
       return;
     }
     if (!strcmp(iface, "org.bluez.Agent1")) {
       if (!strcmp(method, "Cancel") || !strcmp(method, "Release")) {
+        if (!strcmp(method, "Release")) {
+          agent_registered = false;
+          if (!transitioning)
+            recover("agent released by BlueZ", false);
+        }
         // BlueZ also cancels passkey display after a successful pairing.
         // Enrollment still requires the secure-read permission and Paired.
         g_dbus_method_invocation_return_value(invocation, nullptr);
@@ -241,7 +695,8 @@ struct Ble {
       g_variant_unref(peerValue);
       auto addr = address(peer);
       std::cerr << "BlueZ agent callback: " << method << "\n";
-      if (!strcmp(method, "DisplayPasskey") && window()) {
+      if (!strcmp(method, "DisplayPasskey") && window() && enrollment_active &&
+          ready) {
         auto *value = g_variant_get_child_value(parameters, 1);
         auto passkey = g_variant_get_uint32(value);
         g_variant_unref(value);
@@ -283,7 +738,8 @@ struct Ble {
             g_variant_get_fixed_array(bytes, &size, 1));
         bool valid = size == 1 && value[0] == 0 && offset == 0;
         g_variant_unref(bytes);
-        if (!valid || (!window() && !trust.companion(addr)))
+        if (!valid || ((!window() || !enrollment_active || !ready) &&
+                       !trust.companion(addr)))
           throw Failure("forbidden");
         if (!trust.companion(addr) && addr != candidate)
           throw Failure("forbidden");
@@ -298,7 +754,8 @@ struct Ble {
       }
       if (!enrollment.count(addr)) {
         if (offset != 0 ||
-            (!trust.companion(addr) && (!window() || addr != candidate)))
+            (!trust.companion(addr) &&
+             (!window() || !enrollment_active || !ready || addr != candidate)))
           throw Failure("forbidden");
         auto *paired =
             dbus_property(platform.bus(), "org.bluez", peerPath.c_str(),
@@ -382,11 +839,6 @@ void run_ble(Device &device, Trust &trust, LinuxPlatform &platform,
   // Lifetime is the process lifetime, matching BlueZ registrations.
   auto *ble = new Ble{device, trust, platform, config,
                       g_dbus_node_info_new_for_xml(xml, nullptr)};
-  auto *owner = dbus_call(platform.bus(), "org.freedesktop.DBus",
-                          "/org/freedesktop/DBus", "org.freedesktop.DBus",
-                          "GetNameOwner", g_variant_new("(s)", "org.bluez"));
-  ble->bluez_owner = variant_json(owner)[0].get<std::string>();
-  g_variant_unref(owner);
   static const GDBusInterfaceVTable vtable = {
       [](GDBusConnection *, const gchar *sender, const gchar *path,
          const gchar *iface, const gchar *method, GVariant *args,
@@ -431,54 +883,94 @@ void run_ble(Device &device, Trust &trust, LinuxPlatform &platform,
       throw Failure("unavailable");
     }
   }
-  auto *raw =
-      dbus_call(platform.bus(), "org.bluez", "/",
-                "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
-  auto objects = variant_json(raw)[0];
-  g_variant_unref(raw);
-  for (auto &[path, interfaces] : objects.items())
-    if (interfaces.contains("org.bluez.GattManager1") &&
-        interfaces.contains("org.bluez.LEAdvertisingManager1")) {
-      ble->adapter = path;
-      break;
-    }
-  if (ble->adapter.empty())
-    throw Failure("unsupported");
-  // Clear stale manual settings at boot; a live enrollment file reopens them.
-  ble->set_adapter("Discoverable", g_variant_new_boolean(false));
-  ble->set_adapter("Pairable", g_variant_new_boolean(false));
-  auto registerObject = [&](const char *iface, const char *method,
-                            const char *path) {
-    GVariantBuilder options;
-    g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
-    auto *reply = dbus_call(
-        platform.bus(), "org.bluez", ble->adapter.c_str(), iface, method,
-        g_variant_new("(o@a{sv})", path, g_variant_builder_end(&options)));
-    g_variant_unref(reply);
-  };
-  registerObject("org.bluez.GattManager1", "RegisterApplication", ROOT);
-  registerObject("org.bluez.LEAdvertisingManager1", "RegisterAdvertisement",
-                 "/com/cta2000/advertisement");
-  auto *reply =
-      dbus_call(platform.bus(), "org.bluez", "/org/bluez",
-                "org.bluez.AgentManager1", "RegisterAgent",
-                g_variant_new("(os)", "/com/cta2000/agent", "DisplayOnly"));
-  g_variant_unref(reply);
-  reply = dbus_call(platform.bus(), "org.bluez", "/org/bluez",
-                    "org.bluez.AgentManager1", "RequestDefaultAgent",
-                    g_variant_new("(o)", "/com/cta2000/agent"));
-  g_variant_unref(reply);
-  g_timeout_add_seconds(
-      1,
+  // Every lifecycle callback belongs to the GLib context, including owner
+  // discovery. Do not pin the BlueZ unique owner across daemon restarts.
+  g_main_context_invoke(
+      nullptr,
       [](gpointer data) -> gboolean {
-        auto *b = static_cast<Ble *>(data);
-        try {
-          b->sync_window();
-        } catch (const std::exception &error) {
-          std::cerr << "BLE enrollment state update failed: " << error.what()
-                    << "\n";
-        }
-        return G_SOURCE_CONTINUE;
+        auto *ble = static_cast<Ble *>(data);
+        g_bus_watch_name_on_connection(
+            ble->platform.bus(), "org.bluez", G_BUS_NAME_WATCHER_FLAGS_NONE,
+            [](GDBusConnection *, const gchar *, const gchar *owner,
+               gpointer data) {
+              auto *b = static_cast<Ble *>(data);
+              b->lost("BlueZ owner changed");
+              b->bluez_owner = owner;
+              b->sync_window();
+            },
+            [](GDBusConnection *, const gchar *, gpointer data) {
+              auto *b = static_cast<Ble *>(data);
+              b->lost("BlueZ is unavailable");
+              b->bluez_owner.clear();
+            },
+            ble, nullptr);
+        g_dbus_connection_signal_subscribe(
+            ble->platform.bus(), "org.bluez", "org.freedesktop.DBus.Properties",
+            "PropertiesChanged", nullptr, "org.bluez.Adapter1",
+            G_DBUS_SIGNAL_FLAGS_NONE,
+            [](GDBusConnection *, const gchar *, const gchar *path,
+               const gchar *, const gchar *, GVariant *args, gpointer data) {
+              auto *b = static_cast<Ble *>(data);
+              if (b->adapter != path || b->halted)
+                return;
+              auto changed = variant_json(args)[1];
+              if (changed.contains("UUIDs")) {
+                auto uuids = changed["UUIDs"];
+                if (std::find(uuids.begin(), uuids.end(), Ble::UUID) ==
+                    uuids.end()) {
+                  b->gatt_verified = false;
+                  if (!b->transitioning)
+                    b->recover("local GATT UUID disappeared", true);
+                }
+              }
+              if (!b->transitioning && b->enrollment_active &&
+                  ((changed.contains("Discoverable") &&
+                    changed["Discoverable"] == false) ||
+                   (changed.contains("Pairable") &&
+                    changed["Pairable"] == false)))
+                b->recover("enrollment adapter mode was lost", false);
+            },
+            ble, nullptr);
+        g_dbus_connection_signal_subscribe(
+            ble->platform.bus(), "org.bluez",
+            "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", nullptr,
+            nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+            [](GDBusConnection *, const gchar *, const gchar *, const gchar *,
+               const gchar *, GVariant *args, gpointer data) {
+              auto *b = static_cast<Ble *>(data);
+              if (variant_json(args)[0] == b->adapter) {
+                bool agent = b->agent_registered;
+                b->lost("Bluetooth adapter removed");
+                b->agent_registered = agent;
+                b->halted = true; // wait for a capable adapter, not a
+                                  // one-second retry loop
+              }
+            },
+            ble, nullptr);
+        g_dbus_connection_signal_subscribe(
+            ble->platform.bus(), "org.bluez",
+            "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", nullptr,
+            nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+            [](GDBusConnection *, const gchar *, const gchar *, const gchar *,
+               const gchar *, GVariant *args, gpointer data) {
+              auto *b = static_cast<Ble *>(data);
+              auto interfaces = variant_json(args)[1];
+              if (interfaces.contains("org.bluez.GattManager1") &&
+                  interfaces.contains("org.bluez.LEAdvertisingManager1") &&
+                  !b->ready && !b->transitioning) {
+                b->halted = false;
+                b->sync_window();
+              }
+            },
+            ble, nullptr);
+        g_timeout_add_seconds(
+            1,
+            [](gpointer data) -> gboolean {
+              static_cast<Ble *>(data)->sync_window();
+              return G_SOURCE_CONTINUE;
+            },
+            ble);
+        return G_SOURCE_REMOVE;
       },
       ble);
 }

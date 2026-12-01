@@ -25,11 +25,12 @@ int main(int argc, char **argv) {
         fs::remove(passkey);
       write_private(config.at("enrollment_file"),
                     Json({{"expires", expires}, {"session", session}}).dump());
-      std::cout
-          << "Enrollment open for 120 seconds. In the Windows app, discover "
-             "CT-A2000 and select Enroll; Windows will request the passkey.\n"
-          << std::flush;
+      std::cout << "Preparing Bluetooth enrollment (120-second request). Wait "
+                   "for ready before scanning in the Windows app.\n"
+                << std::flush;
       std::string shown, shownPhase;
+      bool acknowledged = false, delivered = false;
+      const auto acknowledgement_deadline = now_ms() + 10000;
       while (now_ms() < expires) {
         auto statusPath =
             config.at("enrollment_file").get<std::string>() + ".status";
@@ -39,7 +40,25 @@ int main(int argc, char **argv) {
           if (state.value("session", "") == session && phase != shownPhase) {
             std::cout << "Enrollment status: " << phase << "\n" << std::flush;
             shownPhase = phase;
+            acknowledged = true;
+            if (phase == "ready")
+              std::cout << "Bluetooth enrollment ready. Discover CT-A2000 in "
+                           "Flutter and select Enroll.\n"
+                        << std::flush;
+            if (phase == "credentials_delivered")
+              delivered = true;
+            if (phase == "failed" || phase == "cleanup_failed") {
+              std::cerr << "Enrollment failed: "
+                        << state.value("detail", "See backend journal") << "\n";
+              return 1;
+            }
           }
+        }
+        if (!acknowledged && now_ms() > acknowledgement_deadline) {
+          write_private(config.at("enrollment_file"), "{}");
+          std::cerr << "Backend did not acknowledge enrollment within 10 "
+                       "seconds. Check the service journal.\n";
+          return 1;
         }
         if (fs::exists(passkey)) {
           auto value = read_private(passkey);
@@ -51,15 +70,37 @@ int main(int argc, char **argv) {
         }
         auto window = Json::parse(read_private(config.at("enrollment_file")));
         if (!window.contains("expires")) {
-          std::cout << "Credentials delivered to companion. Finish saving "
-                       "trust in the Windows app.\n";
-          return 0;
+          // The status and request are separate atomic files. Recheck status
+          // after seeing closure so a concurrent final page cannot look like
+          // failure.
+          if (fs::exists(statusPath)) {
+            auto outcome = Json::parse(read_private(statusPath));
+            if (outcome.value("session", "") == session) {
+              delivered = outcome.value("phase", "") == "credentials_delivered";
+              if (outcome.value("phase", "") == "failed" ||
+                  outcome.value("phase", "") == "cleanup_failed") {
+                std::cerr << "Enrollment failed: "
+                          << outcome.value("detail", "See backend journal")
+                          << "\n";
+                return 1;
+              }
+            }
+          }
+          if (delivered) {
+            std::cout << "Credentials delivered. Finish saving trust in the "
+                         "Windows app.\n";
+            return 0;
+          }
+          std::cerr << "Enrollment closed before credential delivery; check "
+                       "backend status.\n";
+          return 1;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
       }
       write_private(config.at("enrollment_file"), "{}");
-      std::cout << "Enrollment window closed.\n";
-      return 0;
+      std::cerr << "Enrollment timed out. Bluetooth cleanup is handled by the "
+                   "backend; check its status/journal.\n";
+      return 1;
     }
     fs::create_directories(config.at("music_directory").get<std::string>());
     Library library(config.at("database"), config.at("music_directory"));

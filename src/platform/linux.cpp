@@ -414,25 +414,50 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
         }
       return {{"devices", out}};
     }
+    std::shared_ptr<void> bluetooth_lease;
+    if (op == "audioScan" || op == "audioPair" || op == "audioConnect" ||
+        op == "audioDisconnect") {
+      bool expected = false;
+      if (!bluetooth_gate->compare_exchange_strong(expected, true))
+        throw Failure(
+            "unavailable",
+            "Bluetooth adapter transition or audio operation in progress");
+      bluetooth_lease = std::shared_ptr<void>(
+          nullptr, [gate = bluetooth_gate](void *) { gate->store(false); });
+    }
     if (op == "audioScan") {
       for (auto &[path, interfaces] : objects.items())
         if (interfaces.contains("org.bluez.Adapter1")) {
           call(bus_, "org.bluez", path, "org.bluez.Adapter1", "StartDiscovery");
-          auto *context = new std::pair<GDBusConnection *, std::string>(
-              G_DBUS_CONNECTION(g_object_ref(bus_)), path);
+          struct Scan {
+            GDBusConnection *bus;
+            std::string path;
+            std::shared_ptr<void> lease;
+          };
+          auto *context = new Scan{G_DBUS_CONNECTION(g_object_ref(bus_)), path,
+                                   bluetooth_lease};
           g_timeout_add_seconds(
               15,
               [](gpointer data) -> gboolean {
-                auto *ctx =
-                    static_cast<std::pair<GDBusConnection *, std::string> *>(
-                        data);
-                try {
-                  call(ctx->first, "org.bluez", ctx->second,
-                       "org.bluez.Adapter1", "StopDiscovery");
-                } catch (...) {
-                }
-                g_object_unref(ctx->first);
-                delete ctx;
+                auto *ctx = static_cast<Scan *>(data);
+                g_dbus_connection_call(
+                    ctx->bus, "org.bluez", ctx->path.c_str(),
+                    "org.bluez.Adapter1", "StopDiscovery", nullptr, nullptr,
+                    G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
+                    [](GObject *source, GAsyncResult *result, gpointer data) {
+                      std::unique_ptr<Scan> ctx(static_cast<Scan *>(data));
+                      GError *error = nullptr;
+                      auto *reply = g_dbus_connection_call_finish(
+                          G_DBUS_CONNECTION(source), result, &error);
+                      if (reply)
+                        g_variant_unref(reply);
+                      if (error) {
+                        std::cerr << "BlueZ audio StopDiscovery failed\n";
+                        g_error_free(error);
+                      }
+                      g_object_unref(ctx->bus);
+                    },
+                    ctx);
                 return G_SOURCE_REMOVE;
               },
               context);
@@ -454,18 +479,39 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
         std::lock_guard guard(pairing_mutex_);
         audio_pair_ = path;
       }
-      try {
-        call(bus_, "org.bluez", path, "org.bluez.Device1",
-             op == "audioPair"      ? "Pair"
-             : op == "audioConnect" ? "Connect"
-                                    : "Disconnect");
-      } catch (...) {
-        std::lock_guard guard(pairing_mutex_);
-        audio_pair_.clear();
-        throw;
-      }
-      std::lock_guard guard(pairing_mutex_);
-      audio_pair_.clear();
+      // Pair may invoke our Agent1: never block the GLib callback context.
+      struct AudioOperation {
+        LinuxPlatform *platform;
+        std::shared_ptr<void> lease;
+        std::string operation;
+      };
+      auto *pending = new AudioOperation{this, bluetooth_lease, op};
+      g_dbus_connection_call(
+          bus_, "org.bluez", path.c_str(), "org.bluez.Device1",
+          op == "audioPair"      ? "Pair"
+          : op == "audioConnect" ? "Connect"
+                                 : "Disconnect",
+          nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 15000, nullptr,
+          [](GObject *source, GAsyncResult *result, gpointer data) {
+            std::unique_ptr<AudioOperation> pending(
+                static_cast<AudioOperation *>(data));
+            GError *error = nullptr;
+            auto *reply = g_dbus_connection_call_finish(
+                G_DBUS_CONNECTION(source), result, &error);
+            if (reply)
+              g_variant_unref(reply);
+            if (error) {
+              auto *name = g_dbus_error_get_remote_error(error);
+              std::cerr << "BlueZ " << pending->operation
+                        << " failed: " << (name ? name : "D-Bus failure")
+                        << "\n";
+              g_free(name);
+              g_error_free(error);
+            }
+            std::lock_guard guard(pending->platform->pairing_mutex_);
+            pending->platform->audio_pair_.clear();
+          },
+          pending);
     } else if (op == "audioSelect") {
       auto dump = Json::parse(execute({"pw-dump"}).get<std::string>());
       auto address =

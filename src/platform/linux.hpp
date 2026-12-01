@@ -1,6 +1,8 @@
 #pragma once
 #include "models/types.hpp"
+#include <atomic>
 #include <gio/gio.h>
+#include <memory>
 #include <mutex>
 namespace cta {
 // Linux owns all profiles, passwords, bonds and audio routing. No mirrored DB.
@@ -14,6 +16,10 @@ class LinuxPlatform {
   std::string pending_profile_, pending_active_, checkpoint_;
 
 public:
+  // Shared lease: adapter transitions and explicit audio scans/pairing must not
+  // overlap.
+  std::shared_ptr<std::atomic_bool> bluetooth_gate =
+      std::make_shared<std::atomic_bool>(false);
   explicit LinuxPlatform(GDBusConnection *connection = nullptr);
   ~LinuxPlatform();
   Json command(const std::string &operation, const Json &payload);

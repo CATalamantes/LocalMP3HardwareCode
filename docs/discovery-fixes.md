@@ -1,5 +1,9 @@
 # Windows discovery and enrollment fixes ? December 1, 2026
 
+## Follow-up
+
+The owner subsequently verified Wi-Fi discovery but reported physical BLE failure. The latest [BLE lifecycle correction](ble-lifecycle-fixes.md) supersedes the Bluetooth readiness and retry behavior described below. This original report records the preceding revision, not physical Bluetooth acceptance.
+
 ## Findings and implementation
 
 - Backend enrollment enabled Pairable but never Discoverable, matching the owner's adapter report. It now manages both Adapter1 properties and timeouts during the enrollment window, disables them on expiry/completion, and refreshes the advertisement asynchronously because BlueZ caches advertisement properties. The UUID advertisement remains available for bonded BLE recovery after enrollment closes. This uses stable BlueZ properties rather than experimental advertising extensions.
