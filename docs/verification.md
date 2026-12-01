@@ -1,5 +1,9 @@
 # Verification — December 1, 2026
 
+## Independent Wi-Fi increment
+
+See [Wi-Fi enrollment](wifi-enrollment.md) for the current build/test evidence and physical acceptance steps. BLE troubleshooting is paused; working network-level home/hotspot access now has an independent HTTPS enrollment path.
+
 ## Physical BLE lifecycle correction
 
 The owner confirmed the earlier revision builds and runs on the Radxa and Wi-Fi discovery works, but reported recurring BlueZ Busy errors and missing BLE discovery. See [BLE lifecycle fixes](ble-lifecycle-fixes.md) for the current implementation, local evidence, repository outputs and physical acceptance procedure. Successful prior mocks did not establish radio compatibility.

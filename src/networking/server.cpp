@@ -47,6 +47,7 @@ void serve(Device &device, Trust &trust, const Json &config,
     }
     ++active;
     net::post(workers, [&, socket = std::move(socket)]() mutable {
+      std::function<void(bool)> response_complete;
       try {
         timeval timeout{5, 0};
         setsockopt(socket.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
@@ -70,6 +71,9 @@ void serve(Device &device, Trust &trust, const Json &config,
           status = 403;
           result = {{"error", {{"code", "forbidden"}}}};
         }
+        bool enrollment = req.method() == http::verb::post &&
+                          req.target() == "/v1/enrollment/wifi" &&
+                          req.find(http::field::origin) == req.end();
         if (authorized && req.target() == "/v1/events" && ws::is_upgrade(req)) {
           ws::stream<beast::ssl_stream<tcp::socket>> events(std::move(stream));
           events.accept(req);
@@ -89,7 +93,22 @@ void serve(Device &device, Trust &trust, const Json &config,
           boost::system::error_code ignored;
           events.next_layer().next_layer().close(ignored);
         } else {
-          if (authorized) {
+          if (enrollment) {
+            try {
+              if (req.body().size() > 8192)
+                throw Failure("invalid_input");
+              result = trust.enroll_wifi(Json::parse(req.body()), config);
+              status = 200;
+            } catch (const Failure &e) {
+              status = e.code == "invalid_input" ? 400
+                       : e.code == "forbidden"   ? 403
+                                                 : 503;
+              result = {{"error", {{"code", e.code}}}};
+            } catch (const Json::exception &) {
+              status = 400;
+              result = {{"error", {{"code", "invalid_input"}}}};
+            }
+          } else if (authorized) {
             try {
               if (req.method() == http::verb::post &&
                   req.target() == "/v1/commands") {
@@ -100,7 +119,7 @@ void serve(Device &device, Trust &trust, const Json &config,
                             {"request_id", body.at("request_id")},
                             {"result", {{"accepted", true}}}};
                 } else
-                  result = device.request(body);
+                  result = device.request(body, false, &response_complete);
               } else if (req.method() == http::verb::get &&
                          (req.target() == "/v1/status" ||
                           req.target() == "/v1/library"))
@@ -130,10 +149,18 @@ void serve(Device &device, Trust &trust, const Json &config,
           response.body() = result.dump();
           response.prepare_payload();
           http::write(stream, response);
+          if (response_complete) {
+            auto complete = std::move(response_complete);
+            response_complete = {};
+            complete(true);
+          }
           boost::system::error_code ignored;
           stream.next_layer().close(ignored);
         }
-      } catch (const std::exception &) { /* No request bodies, credentials or
+      } catch (const std::exception &) {
+        if (response_complete)
+          response_complete(false);
+        /* No request bodies, credentials or
                                             TLS material in logs. */
       }
       --active;

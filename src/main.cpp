@@ -8,13 +8,22 @@
 int main(int argc, char **argv) {
   using namespace cta;
   try {
+    bool wifi_enrolling = argc == 3 && std::string(argv[1]) == "--enroll-wifi";
     bool enrolling = argc == 3 && std::string(argv[1]) == "--enroll";
-    if (argc != 2 && !enrolling) {
-      std::cerr << "Usage: cta2000 [--enroll] config.json\n";
+    if (argc != 2 && !enrolling && !wifi_enrolling) {
+      std::cerr << "Usage: cta2000 [--enroll|--enroll-wifi] config.json\n";
       return 2;
     }
-    auto config = Json::parse(read_private(argv[enrolling ? 2 : 1]));
+    auto config =
+        Json::parse(read_private(argv[(enrolling || wifi_enrolling) ? 2 : 1]));
     read_private(config.at("private_key"));
+    if (wifi_enrolling) {
+      auto bundle = Trust::open_wifi_enrollment(config);
+      std::cerr << "Wi-Fi enrollment is open for five minutes. Paste/import "
+                   "this private bundle in Flutter. Do not share or log it.\n";
+      std::cout << bundle.dump(2) << "\n";
+      return 0;
+    }
     if (enrolling) {
       if (!config.value("development_enrollment", false))
         throw Failure("forbidden");
@@ -142,8 +151,14 @@ int main(int argc, char **argv) {
           &context);
     std::thread mainLoop([&] { g_main_loop_run(loop); });
     try {
-      if (platform)
-        run_ble(device, trust, *platform, config);
+      if (platform) {
+        try {
+          run_ble(device, trust, *platform, config);
+        } catch (const std::exception &) {
+          std::cerr << "BLE initialization unavailable; HTTPS and Wi-Fi remain "
+                       "enabled\n";
+        }
+      }
       std::cerr
           << "CT-A2000 listening (HTTPS); hardware verification required\n";
       serve(device, trust, config, running);

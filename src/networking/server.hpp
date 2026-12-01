@@ -14,6 +14,9 @@ public:
   bool companion(const std::string &address) const;
   Json enroll(const std::string &address, const std::string &certificate,
               const std::string &device_id, const std::string &endpoint);
+  bool occupied() const;
+  static Json open_wifi_enrollment(const Json &config);
+  Json enroll_wifi(const Json &request, const Json &config);
   void revoke();
 };
 void serve(Device &device, Trust &trust, const Json &config,

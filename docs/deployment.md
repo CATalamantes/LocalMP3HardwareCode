@@ -42,7 +42,11 @@ journalctl --user -u cta2000.service -f
 
 PipeWire and WirePlumber remain user services. Inspect the installed WirePlumber version and existing policy before applying any headless Bluetooth seat-monitoring change: 0.4 uses Lua fragments; 0.5 uses a different configuration format. Do not install a guessed configuration for the wrong version. A service being enabled does not prove reboot-time audio routing works.
 
-## First companion enrollment
+## Independent Wi-Fi enrollment (current priority)
+
+Follow [Wi-Fi enrollment and owner-run update](wifi-enrollment.md). It works on the existing home network or hotspot without BLE, preserves the current identity/certificate, and uses the existing private configuration. The runtime recovery extension is a separate proposal; do not replace the installed startup script/service during the backend update.
+
+## Optional BLE companion enrollment
 
 1. Keep an authenticated SSH terminal open and run `/usr/local/bin/cta2000 --enroll ~/.local/state/cta2000/config.json`.
 2. Wait for the terminal to report `Bluetooth enrollment ready`. If it reports a preparation or cleanup failure, inspect its exact operation/property error and the backend journal. Within two minutes of opening the request, open Connections in the updated native Windows app, discover via BLE, and select Enroll. The app requests authenticated Windows LE pairing. Enter the passkey displayed in the SSH terminal into the Windows pairing prompt. Just Works is not accepted for companion enrollment.
@@ -53,13 +57,13 @@ Enrollment closes after success or timeout, and is not automatically reopened at
 
 ## Wi-Fi and audio
 
-Connections exposes scans, saved networks, connect, status and forget. NetworkManager owns all profiles, passwords, saving and autoconnect. New/updated settings are staged in memory, persisted after activation, and protected by a 90-second NetworkManager checkpoint. Existing saved profiles are reused. Failed activation restores the prior state; BLE remains available for another attempt. No internet connectivity check is required. Forgetting an active network can intentionally disconnect Wi-Fi. WPA2/WPA3 Personal support depends on the installed radio/NetworkManager stack; enterprise Wi-Fi is unsupported.
+Connections exposes scans, saved networks, connect, status and forget. NetworkManager owns all profiles, passwords, saving and autoconnect. New/updated settings are staged in memory, persisted after authenticated companion reconnection and confirmation, and protected by a 90-second NetworkManager checkpoint. Existing saved profiles are reused. Failed or unconfirmed activation restores the prior state, with bounded fallback to the existing hotspot if necessary. BLE remains optional and is not required for recovery. No internet connectivity check is required. The fallback hotspot is protected from deletion; connect another network before forgetting an active client profile. WPA2/WPA3 Personal support depends on the installed radio/NetworkManager stack; enterprise Wi-Fi is unsupported.
 
 Bluetooth Audio scans for speakers/headphones and exposes pair/connect/disconnect/output selection. Pair/connect/disconnect return acceptance while BlueZ finishes asynchronously; refresh device status to observe completion. Conflicting adapter transitions and audio operations are serialized; retry a request reported unavailable after the current operation finishes. Refresh after the scan to see new results. The backend uses BlueZ plus `pw-dump` and `wpctl`, without shell command interpolation. Basic audio devices that pair without numeric confirmation are supported only through an explicit audio-pair request for that selected device; this does not authorize companion GATT access. Audio devices requiring an additional PIN/confirmation flow are currently unsupported and must be paired using the existing Linux tools.
 
 ## Updates and physical acceptance
 
-For this already configured device, follow the exact update commands in [BLE lifecycle fixes](ble-lifecycle-fixes.md#owner-run-update). Do not rerun initial configuration. After an approved Git update, rebuild, run the available local checks, install the executable, then `systemctl --user restart cta2000`. Read logs with `journalctl --user -u cta2000 -b`. SIGTERM stops the local backend gracefully; closing the companion does not stop playback. A backend restart begins idle.
+For this already configured device, follow the exact update commands in [Wi-Fi enrollment update](wifi-enrollment.md#owner-run-backend-update). Do not rerun initial configuration. After an approved Git update, rebuild, run the available local checks, install the executable, then `systemctl --user restart cta2000`. Read logs with `journalctl --user -u cta2000 -b`. SIGTERM stops the local backend gracefully; closing the companion does not stop playback. A backend restart begins idle.
 
 - [ ] Reboot; verify backend, PipeWire and WirePlumber without an SSH session.
 - [ ] Discover from Windows, authenticate and retrieve the actual device library.

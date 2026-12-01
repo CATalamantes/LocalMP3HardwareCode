@@ -1,6 +1,7 @@
 #pragma once
 #include "services/library.hpp"
 #include "services/playback.hpp"
+#include <functional>
 #include <mutex>
 namespace cta {
 class LinuxPlatform;
@@ -20,7 +21,8 @@ class Device {
 public:
   Device(Library &library, AudioEngine &audio, std::string id,
          LinuxPlatform *platform = nullptr);
-  Json request(const Json &request, bool ble = false);
+  Json request(const Json &request, bool ble = false,
+               std::function<void(bool)> *response_complete = nullptr);
   Json events();
   void tick();
   Json capabilities(bool ble = false);

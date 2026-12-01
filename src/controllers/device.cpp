@@ -19,8 +19,8 @@ Json Device::capabilities(bool ble) {
   if (platform_)
     for (const char *n :
          {"wifiScan", "wifiSaved", "wifiStatus", "wifiConnect", "wifiForget",
-          "audioScan", "audioDevices", "audioPair", "audioConnect",
-          "audioDisconnect", "audioSelect"})
+          "wifiConfirm", "audioScan", "audioDevices", "audioPair",
+          "audioConnect", "audioDisconnect", "audioSelect"})
       names.push_back(n);
   return {{"operations", names}};
 }
@@ -200,7 +200,8 @@ Json Device::dispatch(const std::string &op, const Json &p, bool ble) {
     return platform_->command(op, p);
   return {{"accepted", true}};
 }
-Json Device::request(const Json &req, bool ble) {
+Json Device::request(const Json &req, bool ble,
+                     std::function<void(bool)> *response_complete) {
   std::lock_guard guard(mutex_);
   Json response = {{"protocol_version", 1},
                    {"request_id", req.is_object()
@@ -212,7 +213,17 @@ Json Device::request(const Json &req, bool ble) {
         req["request_id"].get<std::string>().empty() ||
         !req.at("payload").is_object())
       throw Failure("invalid_input");
-    response["result"] = dispatch(req.at("operation"), req.at("payload"), ble);
+    if (response_complete && platform_ &&
+        req.at("operation") == "wifiConnect") {
+      response["result"] = platform_->prepare_network(req.at("payload"));
+      auto id = response["result"].at("operation_id").get<std::string>();
+      *response_complete = [this, id](bool delivered) {
+        std::lock_guard guard(mutex_);
+        platform_->network_response(id, delivered);
+      };
+    } else
+      response["result"] =
+          dispatch(req.at("operation"), req.at("payload"), ble);
   } catch (const Failure &e) {
     response["error"] = {{"code", e.code}};
   } catch (const Json::exception &) {

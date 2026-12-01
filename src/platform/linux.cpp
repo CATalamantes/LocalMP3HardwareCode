@@ -149,13 +149,67 @@ bool LinuxPlatform::audio_pairing(const std::string &path) {
   std::lock_guard guard(pairing_mutex_);
   return audio_pair_ == path;
 }
-LinuxPlatform::~LinuxPlatform() { g_object_unref(bus_); }
+LinuxPlatform::~LinuxPlatform() {
+  if (original_settings_)
+    g_variant_unref(original_settings_);
+  g_object_unref(bus_);
+}
+void LinuxPlatform::restore_profile() {
+  if (!original_settings_)
+    return;
+  GVariantBuilder options;
+  g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
+  call(bus_, NM, original_profile_,
+       "org.freedesktop.NetworkManager.Settings.Connection", "Update2",
+       g_variant_new("(@a{sa{sv}}u@a{sv})", g_variant_ref(original_settings_),
+                     2u, g_variant_builder_end(&options)));
+  if (original_saved_)
+    call(bus_, NM, original_profile_,
+         "org.freedesktop.NetworkManager.Settings.Connection", "Save");
+  original_saved_ = false;
+  g_variant_unref(original_settings_);
+  original_settings_ = nullptr;
+  original_profile_.clear();
+}
+void LinuxPlatform::activate_hotspot() {
+  auto profiles =
+      call(bus_, NM, "/org/freedesktop/NetworkManager/Settings",
+           "org.freedesktop.NetworkManager.Settings", "ListConnections")[0];
+  for (auto &path : profiles) {
+    auto settings = call(bus_, NM, path,
+                         "org.freedesktop.NetworkManager.Settings.Connection",
+                         "GetSettings")[0];
+    if (settings["connection"].value("id", "") == "CTA-Hotspot" &&
+        settings["802-11-wireless"].value("mode", "") == "ap") {
+      call(bus_, NM, NMP, NM, "ActivateConnection",
+           g_variant_new("(ooo)", path.get<std::string>().c_str(),
+                         wifi_device().c_str(), "/"));
+      network_phase_ = "restoring_hotspot";
+      recovery_deadline_ = now_ms() + 30000;
+      return;
+    }
+  }
+  network_phase_ = "recovery_failed";
+  network_error_ = "Existing CTA-Hotspot profile was not found";
+  recovery_deadline_ = 0;
+}
 void LinuxPlatform::rollback() {
+  bool rollback_failed = false;
+  try {
+    restore_profile();
+  } catch (const Failure &) {
+    rollback_failed = true;
+    network_error_ = "Could not restore the original saved profile";
+  }
   if (!checkpoint_.empty()) {
     try {
-      call(bus_, NM, NMP, NM, "CheckpointRollback",
-           g_variant_new("(o)", checkpoint_.c_str()));
+      auto result = call(bus_, NM, NMP, NM, "CheckpointRollback",
+                         g_variant_new("(o)", checkpoint_.c_str()))[0];
+      for (auto &[path, status] : result.items())
+        if (status != 0)
+          rollback_failed = true;
     } catch (const Failure &) {
+      rollback_failed = true;
     }
     try {
       call(bus_, NM, NMP, NM, "CheckpointDestroy",
@@ -164,7 +218,82 @@ void LinuxPlatform::rollback() {
     }
   }
   pending_active_.clear();
+  pending_profile_.clear();
   checkpoint_.clear();
+  staged_network_ = nullptr;
+  confirmation_required_ = false;
+  network_phase_ = "rolling_back";
+  recovery_deadline_ = now_ms() + 30000;
+  if (rollback_failed && !previous_profile_.empty()) {
+    try {
+      call(bus_, NM, NMP, NM, "ActivateConnection",
+           g_variant_new("(ooo)", previous_profile_.c_str(),
+                         wifi_device().c_str(), "/"));
+    } catch (const Failure &) {
+    }
+  }
+}
+Json LinuxPlatform::prepare_network(const Json &payload) {
+  if (!pending_active_.empty() || !checkpoint_.empty() ||
+      !staged_network_.is_null() || recovery_deadline_)
+    throw Failure("unavailable");
+  if (payload.contains("uuid")) {
+    if (!payload["uuid"].is_string() ||
+        payload["uuid"].get<std::string>().empty())
+      throw Failure("invalid_input");
+  } else {
+    auto ssid = payload.at("ssid_bytes").get<std::vector<unsigned char>>();
+    auto security = payload.value("security", "wpa-psk");
+    if (ssid.empty() || ssid.size() > 32 ||
+        (security != "open" && security != "wpa-psk" && security != "sae"))
+      throw Failure("invalid_input");
+    if (security != "open") {
+      auto password = payload.at("password").get<std::string>();
+      if (password.size() < 8 || password.size() > 63)
+        throw Failure("invalid_input");
+    }
+  }
+  auto dev = wifi_device();
+  auto active = prop(bus_, NM, dev, "org.freedesktop.NetworkManager.Device",
+                     "ActiveConnection")
+                    .get<std::string>();
+  previous_profile_ =
+      active == "/" ? ""
+                    : prop(bus_, NM, active,
+                           "org.freedesktop.NetworkManager.Connection.Active",
+                           "Connection")
+                          .get<std::string>();
+  const gchar *devs[] = {dev.c_str(), nullptr};
+  checkpoint_ = call(bus_, NM, NMP, NM, "CheckpointCreate",
+                     g_variant_new("(^aouu)", devs, 90u, 2u))[0];
+  pending_deadline_ = now_ms() + 90000;
+  network_operation_ = identifier();
+  network_phase_ = "prepared";
+  network_error_.clear();
+  staged_network_ = payload;
+  confirmation_required_ = true;
+  return {{"accepted", true},
+          {"operation_id", network_operation_},
+          {"deadline", pending_deadline_}};
+}
+void LinuxPlatform::network_response(const std::string &operation,
+                                     bool delivered) {
+  if (operation != network_operation_ || staged_network_.is_null())
+    return;
+  if (!delivered) {
+    rollback();
+    return;
+  }
+  auto payload = std::move(staged_network_);
+  staged_network_ = nullptr;
+  network_phase_ = "connecting";
+  try {
+    command("wifiConnect", payload);
+  } catch (const std::exception &) {
+    network_error_ =
+        "Network activation failed; restoring the previous connection";
+    rollback();
+  }
 }
 std::string LinuxPlatform::wifi_device() {
   auto devices = call(bus_, NM, NMP, NM, "GetDevices")[0];
@@ -177,12 +306,15 @@ std::string LinuxPlatform::wifi_device() {
 Json LinuxPlatform::command(const std::string &op, const Json &p) {
   if (op == "wifiScan") {
     auto dev = wifi_device();
+    auto current = command("wifiStatus", Json::object());
+    bool hotspot = current.value("mode", "") == "hotspot";
     GVariantBuilder empty;
     g_variant_builder_init(&empty, G_VARIANT_TYPE("a{sv}"));
     try {
-      call(bus_, NM, dev, "org.freedesktop.NetworkManager.Device.Wireless",
-           "RequestScan",
-           g_variant_new("(@a{sv})", g_variant_builder_end(&empty)));
+      if (!hotspot)
+        call(bus_, NM, dev, "org.freedesktop.NetworkManager.Device.Wireless",
+             "RequestScan",
+             g_variant_new("(@a{sv})", g_variant_builder_end(&empty)));
     } catch (const Failure &) { /* NM may throttle scans; return the current
                                    cached AP list. */
     }
@@ -210,7 +342,8 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
                      {"wpa_flags", props["WpaFlags"]},
                      {"rsn_flags", props["RsnFlags"]}});
     }
-    return {{"networks", out}};
+    return {
+        {"networks", out}, {"scan_available", !hotspot}, {"cached", hotspot}};
   }
   if (op == "wifiSaved") {
     Json out = Json::array();
@@ -224,14 +357,18 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
       auto c = settings["connection"];
       if (c.value("type", "") != "802-11-wireless")
         continue;
-      out.push_back({{"uuid", c["uuid"]},
-                     {"name", c["id"]},
-                     {"autoconnect", c.value("autoconnect", true)}});
+      out.push_back(
+          {{"uuid", c["uuid"]},
+           {"name", c["id"]},
+           {"autoconnect", c.value("autoconnect", true)},
+           {"hotspot", settings["802-11-wireless"].value("mode", "") == "ap"}});
     }
     return {{"networks", out}};
   }
   if (op == "wifiStatus") {
     if (!pending_active_.empty() && now_ms() > pending_deadline_) {
+      network_error_ = "The connection was not confirmed within 90 seconds; "
+                       "restoring the previous network";
       rollback();
     }
     if (!pending_active_.empty()) {
@@ -239,13 +376,25 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
           prop(bus_, NM, pending_active_,
                "org.freedesktop.NetworkManager.Connection.Active", "State");
       if (state == 2) {
-        call(bus_, NM, pending_profile_,
-             "org.freedesktop.NetworkManager.Settings.Connection", "Save");
-        call(bus_, NM, NMP, NM, "CheckpointDestroy",
-             g_variant_new("(o)", checkpoint_.c_str()));
-        pending_active_.clear();
-        checkpoint_.clear();
+        if (confirmation_required_)
+          network_phase_ = "awaiting_confirmation";
+        else {
+          call(bus_, NM, pending_profile_,
+               "org.freedesktop.NetworkManager.Settings.Connection", "Save");
+          call(bus_, NM, NMP, NM, "CheckpointDestroy",
+               g_variant_new("(o)", checkpoint_.c_str()));
+          pending_active_.clear();
+          checkpoint_.clear();
+          if (original_settings_) {
+            g_variant_unref(original_settings_);
+            original_settings_ = nullptr;
+          }
+          original_profile_.clear();
+          original_saved_ = false;
+        }
       } else if (state == 4) {
+        network_error_ = "The selected network did not connect; restoring the "
+                         "previous network";
         rollback();
       }
     }
@@ -263,10 +412,90 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
             ? Json::array()
             : prop(bus_, NM, ip, "org.freedesktop.NetworkManager.IP4Config",
                    "AddressData");
+    auto active = prop(bus_, NM, dev, "org.freedesktop.NetworkManager.Device",
+                       "ActiveConnection")
+                      .get<std::string>();
+    result["mode"] = "disconnected";
+    if (active != "/") {
+      auto profile =
+          prop(bus_, NM, active,
+               "org.freedesktop.NetworkManager.Connection.Active", "Connection")
+              .get<std::string>();
+      auto settings = call(bus_, NM, profile,
+                           "org.freedesktop.NetworkManager.Settings.Connection",
+                           "GetSettings")[0];
+      result["mode"] = settings["802-11-wireless"].value("mode", "") == "ap"
+                           ? "hotspot"
+                           : "client";
+      result["profile"] = settings["connection"].value("id", "");
+      auto bytes = settings["802-11-wireless"].value("ssid", Json::array());
+      std::string ssid;
+      for (auto &b : bytes)
+        ssid += char(b.get<int>());
+      auto *display = g_utf8_make_valid(ssid.data(), ssid.size());
+      result["ssid"] = display;
+      g_free(display);
+    }
+    if (recovery_deadline_) {
+      if (result["state"] == 100) {
+        network_phase_ = network_phase_ == "restoring_hotspot"
+                             ? "hotspot_restored"
+                             : "rolled_back";
+        recovery_deadline_ = 0;
+      } else if (now_ms() > recovery_deadline_) {
+        if (network_phase_ == "restoring_hotspot") {
+          network_phase_ = "recovery_failed";
+          recovery_deadline_ = 0;
+        } else {
+          try {
+            activate_hotspot();
+          } catch (const Failure &) {
+            network_phase_ = "recovery_failed";
+            recovery_deadline_ = 0;
+          }
+        }
+      }
+    }
+    result["operation"] = {{"id", network_operation_},
+                           {"phase", network_phase_},
+                           {"deadline", pending_deadline_},
+                           {"error", network_error_}};
     return result;
   }
+  if (op == "wifiConfirm") {
+    command("wifiStatus", Json::object());
+    if (p.value("operation_id", "") != network_operation_ ||
+        network_phase_ != "awaiting_confirmation" ||
+        now_ms() > pending_deadline_)
+      throw Failure("invalid_input");
+    try {
+      call(bus_, NM, pending_profile_,
+           "org.freedesktop.NetworkManager.Settings.Connection", "Save");
+      original_saved_ = original_settings_ != nullptr;
+      call(bus_, NM, NMP, NM, "CheckpointDestroy",
+           g_variant_new("(o)", checkpoint_.c_str()));
+    } catch (...) {
+      network_error_ = "Network confirmation could not be saved; restoring "
+                       "previous configuration";
+      rollback();
+      throw;
+    }
+    checkpoint_.clear();
+    pending_active_.clear();
+    pending_profile_.clear();
+    confirmation_required_ = false;
+    network_phase_ = "completed";
+    if (original_settings_) {
+      g_variant_unref(original_settings_);
+      original_settings_ = nullptr;
+    }
+    original_profile_.clear();
+    original_saved_ = false;
+    return {{"accepted", true}};
+  }
   if (op == "wifiForget" || op == "wifiConnect") {
-    if (!pending_active_.empty())
+    if (!pending_active_.empty() || !staged_network_.is_null() ||
+        recovery_deadline_ || (op == "wifiForget" && !checkpoint_.empty()))
       throw Failure("unavailable");
     auto dev = wifi_device();
     std::string profile;
@@ -282,23 +511,47 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
       if (p.contains("uuid") && settings["connection"]["uuid"] == p["uuid"])
         profile = path;
       else if (!p.contains("uuid") && p.contains("ssid_bytes") &&
+               settings["802-11-wireless"].value("mode", "") != "ap" &&
                settings["802-11-wireless"]["ssid"] == p["ssid_bytes"])
         profile = path;
     }
     if (op == "wifiForget") {
       if (profile.empty())
         throw Failure("invalid_input");
+      auto selected = call(bus_, NM, profile,
+                           "org.freedesktop.NetworkManager.Settings.Connection",
+                           "GetSettings")[0];
+      if (selected["connection"].value("id", "") == "CTA-Hotspot")
+        throw Failure("forbidden");
+      auto active = prop(bus_, NM, dev, "org.freedesktop.NetworkManager.Device",
+                         "ActiveConnection")
+                        .get<std::string>();
+      if (active != "/" &&
+          prop(bus_, NM, active,
+               "org.freedesktop.NetworkManager.Connection.Active",
+               "Connection") == profile)
+        throw Failure("invalid_input", "Connect another network or hotspot "
+                                       "before forgetting the active profile");
       call(bus_, NM, profile,
            "org.freedesktop.NetworkManager.Settings.Connection", "Delete");
       return {{"accepted", true}};
     }
     const gchar *devs[] = {dev.c_str(), nullptr};
-    checkpoint_ = call(bus_, NM, NMP, NM, "CheckpointCreate",
-                       g_variant_new("(^aouu)", devs, 90u, 2u))[0];
-    pending_deadline_ = now_ms() + 90000;
+    if (checkpoint_.empty()) {
+      checkpoint_ = call(bus_, NM, NMP, NM, "CheckpointCreate",
+                         g_variant_new("(^aouu)", devs, 90u, 2u))[0];
+      pending_deadline_ = now_ms() + 90000;
+    }
     try {
       if (!profile.empty()) {
         if (p.contains("password")) {
+          auto current =
+              call(bus_, NM, profile,
+                   "org.freedesktop.NetworkManager.Settings.Connection",
+                   "GetSettings")[0];
+          if (current["connection"].value("id", "") == "CTA-Hotspot" ||
+              current["802-11-wireless"].value("mode", "") == "ap")
+            throw Failure("forbidden");
           auto security = p.value("security", "wpa-psk");
           auto password = p.at("password").get<std::string>();
           if ((security != "wpa-psk" && security != "sae") ||
@@ -309,6 +562,47 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
                         "org.freedesktop.NetworkManager.Settings.Connection",
                         "GetSettings");
           auto *settings = g_variant_get_child_value(reply, 0);
+          // Native GetSettings omits secrets. Keep a temporary native-variant
+          // backup so a rejected password cannot replace the working profile.
+          auto *secret_reply = dbus_call(
+              bus_, NM, profile.c_str(),
+              "org.freedesktop.NetworkManager.Settings.Connection",
+              "GetSecrets", g_variant_new("(s)", "802-11-wireless-security"));
+          auto *secrets = g_variant_get_child_value(secret_reply, 0);
+          GVariantBuilder backup;
+          g_variant_builder_init(&backup, G_VARIANT_TYPE("a{sa{sv}}"));
+          for (gsize i = 0; i < g_variant_n_children(settings); ++i) {
+            auto *entry = g_variant_get_child_value(settings, i);
+            auto *name = g_variant_get_child_value(entry, 0);
+            auto *values = g_variant_get_child_value(entry, 1);
+            const auto *key = g_variant_get_string(name, nullptr);
+            auto *secret_values =
+                g_variant_lookup_value(secrets, key, G_VARIANT_TYPE("a{sv}"));
+            GVariantDict merged;
+            g_variant_dict_init(&merged, values);
+            if (secret_values) {
+              GVariantIter iter;
+              g_variant_iter_init(&iter, secret_values);
+              const gchar *secret_key;
+              GVariant *secret_value;
+              while (g_variant_iter_next(&iter, "{&sv}", &secret_key,
+                                         &secret_value)) {
+                g_variant_dict_insert_value(&merged, secret_key, secret_value);
+                g_variant_unref(secret_value);
+              }
+              g_variant_unref(secret_values);
+            }
+            g_variant_builder_add(&backup, "{s@a{sv}}", key,
+                                  g_variant_dict_end(&merged));
+            g_variant_unref(values);
+            g_variant_unref(name);
+            g_variant_unref(entry);
+          }
+          original_settings_ =
+              g_variant_ref_sink(g_variant_builder_end(&backup));
+          original_profile_ = profile;
+          g_variant_unref(secrets);
+          g_variant_unref(secret_reply);
           GVariantBuilder changed, credentials, options;
           g_variant_builder_init(&changed, G_VARIANT_TYPE("a{sa{sv}}"));
           for (gsize i = 0; i < g_variant_n_children(settings); ++i) {
@@ -381,12 +675,7 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
         pending_active_ = reply[1];
       }
     } catch (...) {
-      try {
-        call(bus_, NM, NMP, NM, "CheckpointRollback",
-             g_variant_new("(o)", checkpoint_.c_str()));
-      } catch (...) {
-      }
-      checkpoint_.clear();
+      rollback();
       throw;
     }
     return {{"accepted", true}};
