@@ -1,6 +1,10 @@
 # Verification — December 1, 2026
 
-## Executed locally
+## Discovery correction verification
+
+See [discovery fixes](discovery-fixes.md) for the current changes, root causes, modified files, owner-run update and physical checks. The table below describes the earlier integration baseline; its debug build and physical-environment statements are historical. The owner subsequently built and deployed that baseline on Debian 12 ARM64. The discovery correction itself has only been built locally.
+
+## Earlier integration baseline
 
 | Check | Result |
 | --- | --- |

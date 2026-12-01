@@ -22,9 +22,14 @@ void serve(Device &device, Trust &trust, const Json &config,
   tls.use_certificate_chain_file(config.at("certificate"));
   tls.use_private_key_file(config.at("private_key"), net::ssl::context::pem);
   SSL_CTX_set_max_early_data(tls.native_handle(), 0);
+  const auto configured_port = config.value("port", Json(8443));
+  if (!configured_port.is_number_integer() ||
+      configured_port.get<int64_t>() < 1 ||
+      configured_port.get<int64_t>() > 65535)
+    throw Failure("invalid_input", "port must be an integer from 1 to 65535");
+  const auto port = static_cast<uint16_t>(configured_port.get<int64_t>());
   tcp::acceptor acceptor(
-      io, {net::ip::make_address(config.value("listen", "0.0.0.0")),
-           config.value("port", 8443)});
+      io, {net::ip::make_address(config.value("listen", "0.0.0.0")), port});
   acceptor.non_blocking(true);
   net::thread_pool workers(8);
   std::atomic_int active{0};

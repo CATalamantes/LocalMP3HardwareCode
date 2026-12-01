@@ -19,16 +19,28 @@ int main(int argc, char **argv) {
       if (!config.value("development_enrollment", false))
         throw Failure("forbidden");
       auto expires = now_ms() + 120000;
+      auto session = identifier();
       auto passkey = config.at("passkey_file").get<std::string>();
       if (fs::exists(passkey))
         fs::remove(passkey);
       write_private(config.at("enrollment_file"),
-                    Json({{"expires", expires}}).dump());
-      std::cout << "Enrollment open for 120 seconds. Pair CT-A2000 in Windows "
-                   "Bluetooth settings.\n"
-                << std::flush;
-      std::string shown;
+                    Json({{"expires", expires}, {"session", session}}).dump());
+      std::cout
+          << "Enrollment open for 120 seconds. In the Windows app, discover "
+             "CT-A2000 and select Enroll; Windows will request the passkey.\n"
+          << std::flush;
+      std::string shown, shownPhase;
       while (now_ms() < expires) {
+        auto statusPath =
+            config.at("enrollment_file").get<std::string>() + ".status";
+        if (fs::exists(statusPath)) {
+          auto state = Json::parse(read_private(statusPath));
+          auto phase = state.value("phase", "");
+          if (state.value("session", "") == session && phase != shownPhase) {
+            std::cout << "Enrollment status: " << phase << "\n" << std::flush;
+            shownPhase = phase;
+          }
+        }
         if (fs::exists(passkey)) {
           auto value = read_private(passkey);
           if (value != shown) {
@@ -39,7 +51,8 @@ int main(int argc, char **argv) {
         }
         auto window = Json::parse(read_private(config.at("enrollment_file")));
         if (!window.contains("expires")) {
-          std::cout << "Companion enrolled.\n";
+          std::cout << "Credentials delivered to companion. Finish saving "
+                       "trust in the Windows app.\n";
           return 0;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -103,7 +116,13 @@ int main(int argc, char **argv) {
     mainLoop.join();
     g_main_loop_unref(loop);
     return 0;
-  } catch (const std::exception &) {
+  } catch (const std::exception &error) {
+    const auto *failure = dynamic_cast<const Failure *>(&error);
+    std::cerr << "Backend failure: "
+              << (failure
+                      ? failure->what()
+                      : "invalid configuration or unexpected runtime failure")
+              << "\n";
     std::cerr << "Backend startup failed; check configuration permissions, "
                  "dependencies and service availability.\n";
     return 1;

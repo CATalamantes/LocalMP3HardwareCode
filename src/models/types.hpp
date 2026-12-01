@@ -9,7 +9,9 @@ using Json = nlohmann::json;
 namespace fs = std::filesystem;
 struct Failure : std::runtime_error {
   std::string code;
-  explicit Failure(std::string c) : std::runtime_error(c), code(std::move(c)) {}
+  explicit Failure(std::string c, std::string detail = {})
+      : std::runtime_error(detail.empty() ? c : c + ": " + detail),
+        code(std::move(c)) {}
 };
 inline int64_t now_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(

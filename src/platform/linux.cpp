@@ -1,5 +1,6 @@
 #include "linux.hpp"
 #include <cstring>
+#include <iostream>
 namespace cta {
 GVariant *dbus_call(GDBusConnection *bus, const char *service, const char *path,
                     const char *interface, const char *method, GVariant *args) {
@@ -8,9 +9,17 @@ GVariant *dbus_call(GDBusConnection *bus, const char *service, const char *path,
       bus, service, path, interface, method, args, nullptr,
       G_DBUS_CALL_FLAGS_NONE, 15000, nullptr, &error);
   if (!result) {
-    if (error)
+    std::string name = "unknown";
+    if (error) {
+      auto *remote = g_dbus_error_get_remote_error(error);
+      name = remote ? remote : g_quark_to_string(error->domain);
+      g_free(remote);
       g_error_free(error);
-    throw Failure("unavailable");
+    }
+    std::cerr << "D-Bus " << interface << "." << method << " failed: " << name
+              << "\n";
+    throw Failure("unavailable",
+                  std::string(interface) + "." + method + " (" + name + ")");
   }
   return result;
 }

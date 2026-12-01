@@ -45,8 +45,8 @@ PipeWire and WirePlumber remain user services. Inspect the installed WirePlumber
 ## First companion enrollment
 
 1. Keep an authenticated SSH terminal open and run `/usr/local/bin/cta2000 --enroll ~/.local/state/cta2000/config.json`.
-2. Within two minutes, pair CT-A2000 in Windows Bluetooth Settings. Enter the passkey displayed in that SSH terminal. Just Works is not accepted for companion enrollment.
-3. In the native Flutter app, open Connections, discover via BLE, and select Enroll. The protected GATT exchange transfers the API token and certificate pin into Windows protected storage. If the pairing dialog shows no passkey, stop and inspect the negotiated security; do not weaken GATT permissions.
+2. Within two minutes, open Connections in the updated native Windows app, discover via BLE, and select Enroll. The app requests authenticated Windows LE pairing. Enter the passkey displayed in the SSH terminal into the Windows pairing prompt. Just Works is not accepted for companion enrollment.
+3. Wait for credential transfer and trust saving to finish. The protected GATT exchange transfers the API token and certificate pin into Windows protected storage. Discoverability and pairability turn off after transfer or expiry. If Windows never starts pairing, inspect the app pairing error and backend agent callbacks; the terminal cannot display a passkey before BlueZ receives a pairing request.
 4. The app connects over Wi-Fi when possible; otherwise it uses the authenticated BLE bond for status, playback controls and Wi-Fi configuration. Full database synchronization requires Wi-Fi.
 
 Enrollment closes after success or timeout, and is not automatically reopened at boot. The terminal is only a development substitute for the future display/button. Keep the passkey out of logs. Remove obsolete Windows/Radxa bonds before re-enrollment if an old unauthenticated pairing prevents secure pairing. Only one companion is authorized; use reachable-device revocation before enrolling a different companion. If the old companion is lost, stop the service and explicitly remove its private trust record and BlueZ bond as an administrative recovery operation, then reopen enrollment. Do not delete music or the library database.
@@ -59,7 +59,7 @@ Bluetooth Audio scans for speakers/headphones and exposes pair/connect/disconnec
 
 ## Updates and physical acceptance
 
-After an approved Git update, rebuild, run the available local checks, install the executable, then `systemctl --user restart cta2000`. Read logs with `journalctl --user -u cta2000 -b`. SIGTERM stops the local backend gracefully; closing the companion does not stop playback. A backend restart begins idle.
+For this already configured device, follow the exact update commands in [discovery fixes](discovery-fixes.md#owner-run-update). Do not rerun initial configuration. After an approved Git update, rebuild, run the available local checks, install the executable, then `systemctl --user restart cta2000`. Read logs with `journalctl --user -u cta2000 -b`. SIGTERM stops the local backend gracefully; closing the companion does not stop playback. A backend restart begins idle.
 
 - [ ] Reboot; verify backend, PipeWire and WirePlumber without an SSH session.
 - [ ] Discover from Windows, authenticate and retrieve the actual device library.

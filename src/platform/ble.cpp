@@ -26,10 +26,106 @@ struct Ble {
   std::string adapter, candidate, bluez_owner;
   std::map<std::string, std::string> incoming, responses, enrollment;
   std::map<std::string, size_t> cursor;
+  bool enrollment_active = false;
+  std::string session;
+  void status(const std::string &phase) {
+    write_private(config.at("enrollment_file").get<std::string>() + ".status",
+                  Json({{"session", session}, {"phase", phase}}).dump());
+    std::cerr << "BLE enrollment: " << phase << "\n";
+  }
+  void set_adapter(const char *property, GVariant *value) {
+    auto *r = dbus_call(
+        platform.bus(), "org.bluez", adapter.c_str(),
+        "org.freedesktop.DBus.Properties", "Set",
+        g_variant_new("(ssv)", "org.bluez.Adapter1", property, value));
+    g_variant_unref(r);
+  }
+  bool refreshing = false, advertisement_dirty = false;
+  void refresh_advertisement() {
+    if (refreshing || !advertisement_dirty)
+      return;
+    refreshing = true;
+    advertisement_dirty = false;
+    g_dbus_connection_call(
+        platform.bus(), "org.bluez", adapter.c_str(),
+        "org.bluez.LEAdvertisingManager1", "UnregisterAdvertisement",
+        g_variant_new("(o)", "/com/cta2000/advertisement"), nullptr,
+        G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
+        [](GObject *source, GAsyncResult *result, gpointer data) {
+          auto *b = static_cast<Ble *>(data);
+          GError *error = nullptr;
+          auto *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source),
+                                                      result, &error);
+          if (reply)
+            g_variant_unref(reply);
+          if (error) {
+            auto *name = g_dbus_error_get_remote_error(error);
+            std::cerr << "BLE advertisement unregister: "
+                      << (name ? name : "D-Bus failure") << "\n";
+            g_free(name);
+            g_error_free(error);
+          }
+          GVariantBuilder options;
+          g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
+          g_dbus_connection_call(
+              b->platform.bus(), "org.bluez", b->adapter.c_str(),
+              "org.bluez.LEAdvertisingManager1", "RegisterAdvertisement",
+              g_variant_new("(o@a{sv})", "/com/cta2000/advertisement",
+                            g_variant_builder_end(&options)),
+              nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
+              [](GObject *object, GAsyncResult *result, gpointer data) {
+                auto *b = static_cast<Ble *>(data);
+                GError *error = nullptr;
+                auto *reply = g_dbus_connection_call_finish(
+                    G_DBUS_CONNECTION(object), result, &error);
+                if (reply)
+                  g_variant_unref(reply);
+                b->refreshing = false;
+                if (error) {
+                  auto *name = g_dbus_error_get_remote_error(error);
+                  std::cerr << "BLE advertisement refresh failed: "
+                            << (name ? name : "D-Bus failure") << "\n";
+                  g_free(name);
+                  g_error_free(error);
+                  b->advertisement_dirty = true;
+                } else
+                  std::cerr << "BLE advertisement refreshed\n";
+              },
+              b);
+        },
+        this);
+  }
+  void sync_window() {
+    bool open = window();
+    if (open == enrollment_active) {
+      refresh_advertisement();
+      return;
+    }
+    set_adapter("DiscoverableTimeout", g_variant_new_uint32(open ? 120 : 0));
+    set_adapter("PairableTimeout", g_variant_new_uint32(open ? 120 : 0));
+    set_adapter("Pairable", g_variant_new_boolean(open));
+    set_adapter("Discoverable", g_variant_new_boolean(open));
+    advertisement_dirty = true;
+    refresh_advertisement();
+    enrollment_active = open;
+    std::cerr << "BLE discoverability=" << (open ? "on" : "off")
+              << ", pairability=" << (open ? "on" : "off") << "\n";
+  }
   bool window() {
     try {
-      return Json::parse(read_private(config.at("enrollment_file")))
-                 .value("expires", int64_t(0)) > now_ms();
+      auto request = Json::parse(read_private(config.at("enrollment_file")));
+      bool open = request.value("expires", int64_t(0)) > now_ms();
+      if (open) {
+        auto id = request.value(
+            "session", std::to_string(request.value("expires", int64_t(0))));
+        if (id != session) {
+          session = id;
+          candidate.clear();
+          enrollment.clear();
+          status("window_open");
+        }
+      }
+      return open;
     } catch (...) {
       return false;
     }
@@ -44,6 +140,7 @@ struct Ble {
   void close_window() {
     write_private(config.at("enrollment_file"), "{}");
     candidate.clear();
+    sync_window();
   }
   GVariant *property(const char *path, const char *iface, const char *name) {
     if (!strcmp(iface, "org.bluez.GattService1")) {
@@ -61,6 +158,11 @@ struct Ble {
       if (!strcmp(name, "Service"))
         return g_variant_new_object_path(SERVICE);
       if (!strcmp(name, "Flags")) {
+        if (!strcmp(path, ENROLL)) {
+          const gchar *flags[] = {"read", "write", "secure-read",
+                                  "secure-write", nullptr};
+          return g_variant_new_strv(flags, -1);
+        }
         const gchar *flags[] = {
             !strcmp(path, COMMAND) ? "write" : "read",
             !strcmp(path, COMMAND) ? "secure-write" : "secure-read", nullptr};
@@ -138,6 +240,7 @@ struct Ble {
       std::string peer = g_variant_get_string(peerValue, nullptr);
       g_variant_unref(peerValue);
       auto addr = address(peer);
+      std::cerr << "BlueZ agent callback: " << method << "\n";
       if (!strcmp(method, "DisplayPasskey") && window()) {
         auto *value = g_variant_get_child_value(parameters, 1);
         auto passkey = g_variant_get_uint32(value);
@@ -145,6 +248,7 @@ struct Ble {
         char text[7];
         snprintf(text, sizeof text, "%06u", passkey);
         candidate = addr;
+        status("passkey_available");
         write_private(config.at("passkey_file"), text);
         g_dbus_method_invocation_return_value(invocation, nullptr);
         return;
@@ -172,10 +276,29 @@ struct Ble {
       throw Failure("forbidden");
     auto addr = address(peerPath);
     if (!strcmp(path, ENROLL)) {
-      if (writing)
-        throw Failure("forbidden");
+      if (writing) {
+        auto *bytes = g_variant_get_child_value(parameters, 0);
+        gsize size = 0;
+        auto *value = static_cast<const unsigned char *>(
+            g_variant_get_fixed_array(bytes, &size, 1));
+        bool valid = size == 1 && value[0] == 0 && offset == 0;
+        g_variant_unref(bytes);
+        if (!valid || (!window() && !trust.companion(addr)))
+          throw Failure("forbidden");
+        if (!trust.companion(addr) && addr != candidate)
+          throw Failure("forbidden");
+        if (enrollment.count(addr) &&
+            !trust.authenticate(Json::parse(enrollment[addr])
+                                    .at("credential")
+                                    .get<std::string>()))
+          enrollment.erase(addr);
+        cursor[addr] = 0;
+        g_dbus_method_invocation_return_value(invocation, nullptr);
+        return;
+      }
       if (!enrollment.count(addr)) {
-        if (offset != 0 || !window() || addr != candidate)
+        if (offset != 0 ||
+            (!trust.companion(addr) && (!window() || addr != candidate)))
           throw Failure("forbidden");
         auto *paired =
             dbus_property(platform.bus(), "org.bluez", peerPath.c_str(),
@@ -191,12 +314,14 @@ struct Ble {
                                        config.at("base_uri"))
                                .dump();
         cursor[addr] = 0;
-        close_window();
+        status("transferring_credentials");
       }
       auto &result = enrollment[addr];
       reply_page(addr, result, invocation);
-      if (cursor[addr] >= result.size())
-        enrollment.erase(addr);
+      if (cursor[addr] >= result.size()) {
+        status("credentials_delivered");
+        close_window();
+      }
       return;
     }
     if (!trust.companion(addr) && (writing || !responses.count(addr)))
@@ -270,7 +395,12 @@ void run_ble(Device &device, Trust &trust, LinuxPlatform &platform,
           if (!sender || static_cast<Ble *>(p)->bluez_owner != sender)
             throw Failure("forbidden");
           static_cast<Ble *>(p)->method(path, iface, method, args, invocation);
-        } catch (...) {
+        } catch (const std::exception &error) {
+          const auto *failure = dynamic_cast<const Failure *>(&error);
+          std::cerr << "BLE " << iface << "." << method << " failed: "
+                    << (failure ? failure->what()
+                                : "invalid or unexpected request")
+                    << "\n";
           g_dbus_method_invocation_return_dbus_error(
               invocation, "org.bluez.Error.NotAuthorized",
               "Operation unavailable or unauthorized");
@@ -314,6 +444,9 @@ void run_ble(Device &device, Trust &trust, LinuxPlatform &platform,
     }
   if (ble->adapter.empty())
     throw Failure("unsupported");
+  // Clear stale manual settings at boot; a live enrollment file reopens them.
+  ble->set_adapter("Discoverable", g_variant_new_boolean(false));
+  ble->set_adapter("Pairable", g_variant_new_boolean(false));
   auto registerObject = [&](const char *iface, const char *method,
                             const char *path) {
     GVariantBuilder options;
@@ -337,16 +470,13 @@ void run_ble(Device &device, Trust &trust, LinuxPlatform &platform,
   g_variant_unref(reply);
   g_timeout_add_seconds(
       1,
-      [](gpointer p) -> gboolean {
-        auto *b = static_cast<Ble *>(p);
+      [](gpointer data) -> gboolean {
+        auto *b = static_cast<Ble *>(data);
         try {
-          auto *r =
-              dbus_call(b->platform.bus(), "org.bluez", b->adapter.c_str(),
-                        "org.freedesktop.DBus.Properties", "Set",
-                        g_variant_new("(ssv)", "org.bluez.Adapter1", "Pairable",
-                                      g_variant_new_boolean(b->window())));
-          g_variant_unref(r);
-        } catch (...) {
+          b->sync_window();
+        } catch (const std::exception &error) {
+          std::cerr << "BLE enrollment state update failed: " << error.what()
+                    << "\n";
         }
         return G_SOURCE_CONTINUE;
       },
