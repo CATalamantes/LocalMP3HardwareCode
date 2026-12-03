@@ -32,14 +32,14 @@ HTTP command bodies are capped at 2 MiB; Windows caps received JSON at 16 MiB. M
 | Operation | Payload / result |
 | --- | --- |
 | `status`, `capabilities` | Device ID and supported operation names; unavailable hardware telemetry is omitted |
-| `playbackState` | Phase, song ID, actual position/duration, volume, occurrence queue, selected index and queue revision |
+| `playbackState` | Phase, song ID, actual position/duration, volume, occurrence queue, selected index and queue revision; monotonic `state_sequence` orders snapshots within a backend process |
 | `play` | Optional `song_id`; explicit selection autoplays |
 | `pause`, `resume`, `stop`, `next`, `previous` | Empty object |
 | `seek`, `setVolume` | `position_ms` ≥ 0; `volume` from 0 to 1 |
 | `setQueue` | Ordered `song_ids`, `index`, explicit `play` flag |
-| `selectQueue` | `index`, optional `play` |
-| `queueInsert` | `song_id`, `next` boolean; preserves manual upcoming-track priority |
-| `queueRemove`, `queueMove` | `occurrence_id`, queue `revision`, and move `index` |
+| `selectQueue` | Upcoming `occurrence_id`, queue `revision`, explicit `play`; legacy `index` plus optional `play` remains supported |
+| `queueInsert` | `song_id`, `next` boolean; true inserts immediately after current, false appends to the full queue; empty queue prepares without autoplay |
+| `queueRemove`, `queueMove` | Upcoming `occurrence_id`, queue `revision`, and move `index` (final absolute queue position after removal) |
 | `library`, `scanLibrary` | Four-table snapshot; scan reconciles the configured music directory first |
 | `saveSong` | `song_id`, supplied title/artist/lyrics fields; null lyrics explicitly clears |
 | `savePlaylist` | `playlist_id`, name, description, complete occurrence entries; atomic replacement |
@@ -53,6 +53,16 @@ HTTP command bodies are capped at 2 MiB; Windows caps received JSON at 16 MiB. M
 | `revokeTrust` | Revoke the one enrolled companion |
 
 WSS messages contain `device_id`, `instance_id`, `sequence` and `playback`. Every message is a full current snapshot, so missing a message does not require applying deltas. Reconnect restores actual state. Playback does not depend on the WSS connection.
+
+### Queue synchronization
+
+Each queue entry is one object with a unique `occurrence_id`, `song_id`, and legacy `manual` flag. Duplicate songs have distinct occurrence IDs. The manual flag no longer affects insertion priority. Queue mutation responses contain the full confirmed playback snapshot. No queue edit reloads the current audio source, except insertion into an empty queue prepares its first song.
+
+Only entries strictly after `queue_index` can be removed, moved, or selected by occurrence. Stale revisions, missing occurrences, and entries that became current/past are rejected with `invalid_input` without mutation. Selecting an upcoming occurrence with `play: true` starts it immediately. Legacy index selection remains available for existing navigation callers. Structural changes increment `queue_revision`; playback advancement changes the selected index without changing this structural revision.
+
+The companion renders Now Playing and Up Next, hiding previous entries. Hardware retains previous entries for navigation. EOS advances once when another entry exists and stops at the final entry; the app does not initiate remote EOS advancement. App disconnect does not stop playback. A service restart begins idle; queue persistence across hardware restart is not added.
+
+`state_sequence` increases for every playback snapshot (command, read, or event). Reset ordering on a new authenticated connection session; reject delayed snapshots from old sessions. Deploy the updated backend before the updated app, since older backends do not support occurrence selection. After a rejected or uncertain mutation, fetch confirmed state; never automatically replay a write with an unknown outcome. No bulk-clear operation is exposed in the queue UI.
 
 ## BLE GATT
 

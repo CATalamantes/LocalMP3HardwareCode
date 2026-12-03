@@ -13,6 +13,7 @@ class Device {
   Json queue_ = Json::array();
   int index_ = -1;
   int revision_ = 0;
+  uint64_t state_sequence_ = 0;
   std::mutex mutex_;
   Json playback(bool compact = false);
   void select(int index, bool play);

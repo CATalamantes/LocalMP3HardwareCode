@@ -48,6 +48,7 @@ Json Device::playback(bool compact) {
   state["queue_index"] =
       index_ < 0 ? Json(nullptr) : Json(compact ? 0 : index_);
   state["queue_revision"] = revision_;
+  state["state_sequence"] = ++state_sequence_;
   return state;
 }
 void Device::select(int index, bool play) {
@@ -98,7 +99,19 @@ Json Device::dispatch(const std::string &op, const Json &p, bool ble) {
     return playback();
   }
   if (op == "selectQueue") {
-    select(p.at("index"),
+    int target = -1;
+    if (p.contains("occurrence_id")) {
+      if (p.at("revision") != revision_)
+        throw Failure("invalid_input");
+      for (int i = 0; i < int(queue_.size()); ++i)
+        if (queue_[i]["occurrence_id"] == p.at("occurrence_id"))
+          target = i;
+      if (target <= index_)
+        throw Failure("invalid_input");
+    } else {
+      target = p.at("index");
+    }
+    select(target,
            p.value("play", audio_.snapshot()["phase"] == "playing"));
     return playback();
   }
@@ -137,11 +150,10 @@ Json Device::dispatch(const std::string &op, const Json &p, bool ble) {
     library_.song(id);
     int target = index_ + 1;
     if (!p.value("next", false))
-      while (target < int(queue_.size()) && queue_[target]["manual"] == true)
-        ++target;
+      target = int(queue_.size());
     queue_.insert(
         queue_.begin() + target,
-        {{"song_id", id}, {"occurrence_id", identifier()}, {"manual", true}});
+        Json{{"song_id", id}, {"occurrence_id", identifier()}, {"manual", true}});
     ++revision_;
     if (index_ < 0)
       select(0, false);
