@@ -80,9 +80,9 @@ BLE supports status, basic playback, Wi-Fi operations, audio settings and revoca
 
 ## Database synchronization and deletion
 
-Use the existing four tables and foreign keys. The app transactionally replaces its device cache after receiving and validating a consistent snapshot. Device files use private Linux paths; cache songs use `device:///<song_id>`. Preserve all IDs and duplicate playlist occurrences. Never copy a live SQLite file or upload laptop records.
+The four domain tables and foreign keys remain in use. Schema version 2 adds technical synchronization tables through additive migrations. The hardware adds `SYNC_RECEIPT(operation_id,request_hash,result)`; Flutter adds `SYNC_BASE` and `SYNC_OUTBOX`. Existing songs, playlist occurrences, artwork references and history are preserved by migration. Device files use private Linux paths; cache songs use `device:///<song_id>`. Never copy a live SQLite file.
 
-Music/playlist mutations commit on the device, followed by a full cache refresh; artwork uses confirmed song receipts as described below. Disconnected changes are rejected; there is no offline merge or distributed conflict resolver. Existing history is synchronized; new listening-history collection is deferred.
+Flutter journals local metadata, lyrics, artwork and playlist edits atomically with their local writes. Reconnection compares the confirmed baseline, desired local fields and current hardware fields. Independent fields merge; simultaneous changes to the same field use the hardware value. Ordered playlist entries form one content field. The hardware owns playback, queue and listening history; these are never uploaded from the offline journal. Snapshot installation retains still-pending edits and atomically refreshes hardware-owned history using its existing stable IDs.
 
 Deletion stages the file under `.cta-delete/<song_id>`, commits cascades/order normalization, then permanently unlinks the staged file. Startup restores staged files still represented in SONG and finishes unlinking files whose deletion committed. A failed final unlink produces `cleanup_pending`; the app refreshes its cache and reports incomplete physical cleanup. Music scanning excludes staging and symlinks.
 
@@ -102,12 +102,39 @@ Artwork operations use the existing authenticated `/v1/commands` Wi-Fi endpoint 
 | `artworkRead` | `artwork_id` (32 lowercase hex characters), byte `offset` (defaults to 0) | `offset`, total `size`, up to 65536 bytes in `data_base64`; offset 0 also returns `sha256` |
 | `artworkRemove` | `song_id`, `expected_artwork_path` | `accepted: true`, confirmed `song` with null artwork |
 
-`SONG.artwork_path` stores `artwork:///` followed by a generated 32-character ID, or null for the existing default artwork. Image files live under `artwork/` beside the configured SQLite database, outside the music directory. Images are immutable PNG/JPEG byte streams stored as private `.image` files. No audio tags or original audio files are edited. Schema version and the four tables remain unchanged.
+`SONG.artwork_path` stores `artwork:///` followed by a generated 32-character ID, or null for the existing default artwork. Image files live under `artwork/` beside the configured SQLite database, outside the music directory. Images are immutable PNG/JPEG byte streams stored as private `.image` files. No audio tags or original audio files are edited. The four domain tables remain unchanged; version 2 adds technical receipts as described above.
 
 The backend permits two staged uploads, expires inactive staging after ten minutes when the next artwork request arrives, and removes abandoned staging at startup. Commits verify complete byte count, SHA-256, PNG/JPEG signatures and header dimensions (1?4096 each), and successful GStreamer decoding within five seconds. Validation runs outside the playback/database lock. The image file and containing directory are synced before the database reference commits. A failed update preserves the previous reference; unreferenced images are collected after successful writes/removal and on startup.
 
 Begin and removal require the caller's expected current reference; commit rechecks that reference in a database transaction. Changed references, invalid bytes/offsets/IDs/checksums, and incomplete/expired uploads are rejected. Decoder absence returns `unsupported`; storage failures return `unavailable`. Cleanup after a committed write is best-effort so a cleanup failure does not turn a confirmed save into a reported failure.
 
-Readers may fetch only generated images still referenced by a song. Files are opened without following symlinks; requests never accept a filesystem path. Flutter caches fully downloaded and validated images under the same immutable ID. A lost commit/removal response is reconciled through the existing library snapshot and reserved reference, never by replaying the mutation. Cache failures produce a warning after a confirmed hardware save. A delayed older library snapshot cannot overwrite a subsequently confirmed song receipt.
+Readers may fetch only generated images still referenced by a song. Files are opened without following symlinks; requests never accept a filesystem path. Flutter caches fully downloaded and validated images under the same immutable ID. Legacy artwork writes reconcile lost responses through the snapshot and reserved reference. Journaled writes include an optional `operation_id` on `artworkCommit` or `artworkRemove`: the result and artwork reference commit in one SQLite transaction, and exact-operation retries return the recorded result. Cache failures produce a warning after a confirmed hardware save. A delayed older library snapshot cannot overwrite a subsequently confirmed song receipt. Local-to-hardware artwork reference normalization also updates later queued edits, avoiding false conflicts after upload or recovery.
 
-No new real-time statistics collection or queue behavior is introduced. Reconnect synchronizes existing metadata, and existing view-refresh orchestration updates artwork in library, playback, queue, and statistics presentations. Browser hardware access and platform scaffolding are unchanged.
+View-refresh orchestration updates artwork in library, playback, queue, and statistics presentations. Browser hardware access and platform scaffolding are unchanged. Queue behavior remains the Increment 1 contract.
+
+## Persistent editing and receipts (final phase)
+
+Both operations below require authenticated Wi-Fi and are advertised in capabilities. Protocol version and endpoint remain unchanged.
+
+| Operation | Payload | Result |
+| --- | --- | --- |
+| `syncApply` | `operation_id` (1-128 characters), `kind` (`song` or `playlist`), `entity_id`, `expected`, `desired` | `accepted:true,entity` on commit; `accepted:false,conflict:true` when the current editable entity differs from `expected` |
+| `syncReceipt` | `operation_id` | `found:false`, or `found:true,result` containing the previously committed result |
+
+A song entity contains `title`, `artist_name`, `lyrics_text`, `artwork_path`. `syncApply` does not change audio paths, format, duration or artwork bytes. Artwork references must already match the hardware; bytes use the artwork API. A playlist entity contains `name`, nullable `description`, and ordered full `PLAYLIST_ENTRY` rows. A null entity represents absence/deletion; song creation/deletion is outside this API. Playlist entry IDs are stable and duplicate songs remain distinct occurrences.
+
+The compare-and-set check, mutation, and receipt insert share one SQLite transaction. Repeating a committed request returns its saved result. Reusing its ID with changed payload is rejected. Unaccepted conflicts leave no receipt and may be recomputed from a fresh snapshot. Artwork receipts additionally bind the operation name. Flutter saves submitted payloads before sending, recovers receipts after uncertain responses, and acknowledges only the matching outbox row. Pending edits and receipts survive process restarts; receipt garbage collection is not implemented.
+
+## Wi-Fi transition additions
+
+`wifiConnect` accepts optional `hidden` and `client_operation_id`. Repeating an existing client nonce returns the current operation rather than starting another checkpoint. `wifiStatus.operation` includes that client nonce alongside the existing server ID and phase. `wifiStatus` also supplies current `profile_uuid` and `ssid_bytes`. Hidden personal profiles retain their hidden setting when credentials change. Open requests do not reuse incompatible secured profiles. Enterprise authentication remains unsupported.
+
+Flutter persists only the operation nonce and start time, never the submitted password. It discovers and authenticates the saved hardware, confirms only a matching operation in `awaiting_confirmation`, and retains pending recovery after its bounded three-minute search. The existing NetworkManager checkpoint, rollback, confirmation and protected recovery hotspot remain authoritative. A persistent user Disconnect blocks automatic reconnection until an explicit Connect/Reconnect.
+
+Authenticated Wi-Fi events include `network` with non-secret availability/state/SSID/mode and `history_revision` alongside `playback`. Network data comes from NetworkManager; failed reads are marked unavailable. Clients must not infer reachability from a remembered SSID.
+
+## Actual listening history
+
+The audio engine accumulates monotonic time only while GStreamer is playing, excluding buffering and seek transitions. It never derives listened time from the media position. `LISTENING_HISTORY.history_id` identifies one source playback session; pause/resume retains it and selecting/restarting a source creates a new session. It records cumulative milliseconds and a counted flag once actual listening reaches the shorter of 30 seconds and half the positive known duration (unknown duration: 30 seconds).
+
+The backend writes cumulative activity about every five seconds and at playback boundaries/count thresholds, including without a Flutter connection. It updates the same history row rather than appending checkpoint duplicates. Hardware events advance `history_revision` after writes; Flutter refreshes the hardware snapshot and database-backed statistics. Queue reordering, artwork and reconnection do not create listening sessions. Abrupt power loss can lose the last unflushed interval; blocked I/O can delay the checkpoint. Backend restart preserves history and starts playback idle as before.

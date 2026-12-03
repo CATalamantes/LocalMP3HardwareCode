@@ -14,6 +14,7 @@ class LinuxPlatform {
   std::string audio_pair_;
   int64_t pending_deadline_ = 0;
   std::string pending_profile_, pending_active_, checkpoint_;
+  std::string network_client_operation_;
   std::string network_operation_, network_phase_ = "idle", network_error_,
                                   previous_profile_;
   Json staged_network_;

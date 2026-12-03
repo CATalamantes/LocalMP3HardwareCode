@@ -18,7 +18,7 @@ class Artwork {
   std::mutex mutex_;
   std::map<std::string, Upload> uploads_;
   std::function<Json(const std::string &)> song_;
-  std::function<Json(const std::string &, const Json &, const Json &)> update_;
+  std::function<Json(const std::string &, const Json &, const Json &, const Json &)> update_;
   std::function<bool(const std::string &)> referenced_;
   std::function<int64_t()> clock_;
   void cleanup(bool startup, bool collect = false);
@@ -27,7 +27,7 @@ class Artwork {
 public:
   static constexpr size_t max_size = 5 * 1024 * 1024, chunk_size = 64 * 1024;
   Artwork(fs::path directory, std::function<Json(const std::string &)> song,
-          std::function<Json(const std::string &, const Json &, const Json &)>
+          std::function<Json(const std::string &, const Json &, const Json &, const Json &)>
               update,
           std::function<bool(const std::string &)> referenced,
           std::function<int64_t()> clock = now_ms);

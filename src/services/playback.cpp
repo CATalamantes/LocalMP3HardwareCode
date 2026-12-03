@@ -20,15 +20,40 @@ GstAudio::GstAudio(const std::string &sink) {
     g_object_set(output, "sync", TRUE, nullptr);
   g_object_set(player_, "audio-sink", output, "video-sink", video, nullptr);
   bus_ = gst_element_get_bus(player_);
+  gst_bus_set_sync_handler(
+      bus_,
+      +[](GstBus *, GstMessage *message, gpointer context) -> GstBusSyncReply {
+        auto *self = static_cast<GstAudio *>(context);
+        if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_STATE_CHANGED &&
+            GST_MESSAGE_SRC(message) == GST_OBJECT(self->player_)) {
+          GstState old, state, pending;
+          gst_message_parse_state_changed(message, &old, &state, &pending);
+          self->listening_.playing(state == GST_STATE_PLAYING);
+        } else if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_BUFFERING) {
+          gint percent = 0;
+          gst_message_parse_buffering(message, &percent);
+          self->listening_.buffering(percent < 100);
+        } else if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ASYNC_DONE &&
+                   GST_MESSAGE_SRC(message) == GST_OBJECT(self->player_)) {
+          self->listening_.seeking(false);
+        } else if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS ||
+                   GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
+          self->listening_.playing(false);
+        }
+        return GST_BUS_PASS;
+      },
+      this, nullptr);
 }
 GstAudio::~GstAudio() {
   gst_element_set_state(player_, GST_STATE_NULL);
+  gst_bus_set_sync_handler(bus_, nullptr, nullptr, nullptr);
   gst_object_unref(bus_);
   gst_object_unref(player_);
   if (fd_ >= 0)
     close(fd_);
 }
 void GstAudio::load(int fd, bool play) {
+  listening_.reset_state();
   gst_element_set_state(player_, GST_STATE_NULL);
   while (auto *message = gst_bus_pop(bus_))
     gst_message_unref(message);
@@ -52,6 +77,7 @@ void GstAudio::load(int fd, bool play) {
 }
 void GstAudio::state(const std::string &command) {
   if (command == "stop") {
+    listening_.reset_state();
     gst_element_set_state(player_, GST_STATE_NULL);
     phase_ = "idle";
     intent_ = false;
@@ -83,10 +109,13 @@ void GstAudio::seek(int64_t position) {
       duration < 0)
     throw Failure("unavailable");
   auto ns = std::min(position * GST_MSECOND, duration);
+  listening_.seeking(true);
   if (!gst_element_seek_simple(
           player_, GST_FORMAT_TIME,
-          GstSeekFlags(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT), ns))
+          GstSeekFlags(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT), ns)) {
+    listening_.seeking(false);
     throw Failure("unavailable");
+  }
 }
 void GstAudio::volume(double value) {
   if (!std::isfinite(value) || value < 0 || value > 1)

@@ -117,7 +117,7 @@ std::string image_type(const std::string &s) {
 } // namespace
 Artwork::Artwork(
     fs::path directory, std::function<Json(const std::string &)> song,
-    std::function<Json(const std::string &, const Json &, const Json &)> update,
+    std::function<Json(const std::string &, const Json &, const Json &, const Json &)> update,
     std::function<bool(const std::string &)> referenced,
     std::function<int64_t()> clock)
     : directory_(std::move(directory)), song_(std::move(song)),
@@ -257,7 +257,7 @@ Json Artwork::request(const std::string &op, const Json &p) {
   }
   if (op == "artworkRemove") {
     auto result =
-        update_(p.at("song_id"), p.at("expected_artwork_path"), nullptr);
+        update_(p.at("song_id"), p.at("expected_artwork_path"), nullptr, p);
     try {
       cleanup(false, true);
     } catch (...) {
@@ -310,7 +310,7 @@ Json Artwork::request(const std::string &op, const Json &p) {
     throw Failure("unavailable");
   Json result;
   try {
-    result = update_(upload.song, upload.expected, "artwork:///" + id);
+    result = update_(upload.song, upload.expected, "artwork:///" + id, p);
   } catch (...) {
     unlinkat(directory_fd_, (id + ".image").c_str(), 0);
     uploads_.erase(found);

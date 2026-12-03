@@ -63,6 +63,8 @@ namespace {
 struct Statement {
   sqlite3_stmt *p = nullptr;
   Statement(sqlite3 *db, const std::string &sql, const Json &args) {
+    if (!args.is_array())
+      throw Failure("invalid_input");
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &p, nullptr) != SQLITE_OK)
       throw Failure("unavailable");
     for (size_t i = 0; i < args.size(); ++i) {
@@ -138,7 +140,7 @@ Library::Library(const fs::path &database, const fs::path &root)
   exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA "
        "synchronous=FULL;");
   auto version = query("PRAGMA user_version")[0]["user_version"].get<int>();
-  if (version > 1)
+  if (version > 2)
     throw Failure("unsupported");
   if (version == 0) {
     std::ifstream input(CTA_SCHEMA_PATH);
@@ -152,6 +154,12 @@ Library::Library(const fs::path &database, const fs::path &root)
       exec("PRAGMA user_version=1;");
     });
   }
+  if (version < 2)
+    transaction([&] {
+      exec("CREATE TABLE IF NOT EXISTS SYNC_RECEIPT (operation_id TEXT PRIMARY "
+           "KEY NOT NULL, request_hash TEXT NOT NULL, result TEXT NOT NULL)");
+      exec("PRAGMA user_version=2");
+    });
   recover();
 }
 Library::~Library() {
@@ -408,10 +416,104 @@ Json Library::mutate(const std::string &op, const Json &p) {
                e.value("added_at", now_ms())});
       }
     } else if (op == "deletePlaylist")
-      run("DELETE FROM PLAYLIST WHERE playlist_id=?", {p.at("playlist_id")});
+      run("DELETE FROM PLAYLIST WHERE playlist_id=?",
+          Json::array({p.at("playlist_id")}));
     else
       throw Failure("unsupported");
   });
   return {{"accepted", true}};
+}
+
+Json Library::editable(const std::string &kind, const std::string &id) {
+  if (kind == "song") {
+    auto rows = query("SELECT title,artist_name,lyrics_text,artwork_path FROM "
+                      "SONG WHERE song_id=?",
+                      {id});
+    return rows.empty() ? Json(nullptr) : rows[0];
+  }
+  if (kind != "playlist")
+    throw Failure("invalid_input");
+  auto rows =
+      query("SELECT name,description FROM PLAYLIST WHERE playlist_id=?", {id});
+  if (rows.empty())
+    return nullptr;
+  rows[0]["entries"] = query("SELECT * FROM PLAYLIST_ENTRY WHERE playlist_id=? "
+                             "ORDER BY position,entry_id",
+                             {id});
+  return rows[0];
+}
+Json Library::receipt(const Json &p) {
+  auto rows = query("SELECT result FROM SYNC_RECEIPT WHERE operation_id=?",
+                    Json::array({p.at("operation_id")}));
+  return rows.empty()
+             ? Json{{"found", false}}
+             : Json{{"found", true},
+                    {"result",
+                     Json::parse(rows[0]["result"].get<std::string>())}};
+}
+Json Library::sync_apply(const Json &p) {
+  Json result;
+  transaction([&] {
+    auto op = p.at("operation_id").get<std::string>();
+    if (op.empty() || op.size() > 128)
+      throw Failure("invalid_input");
+    auto hash = sha256(p.dump());
+    auto prior = query(
+        "SELECT request_hash,result FROM SYNC_RECEIPT WHERE operation_id=?",
+        {op});
+    if (!prior.empty()) {
+      if (prior[0]["request_hash"] != hash)
+        throw Failure("invalid_input");
+      result = Json::parse(prior[0]["result"].get<std::string>());
+      return;
+    }
+    auto kind = p.at("kind").get<std::string>(),
+         id = p.at("entity_id").get<std::string>();
+    auto current = editable(kind, id);
+    if (current != p.at("expected")) {
+      result = {{"accepted", false}, {"conflict", true}};
+      return;
+    }
+    auto desired = p.at("desired");
+    if (kind == "song") {
+      if (current.is_null() || !desired.is_object())
+        throw Failure("invalid_input");
+      for (const char *key : {"title", "artist_name", "lyrics_text"}) {
+        auto value = desired.at(key);
+        if ((!value.is_string() &&
+             !(std::string(key) == "lyrics_text" && value.is_null())) ||
+            (std::string(key) == "title" && value.get<std::string>().empty()))
+          throw Failure("invalid_input");
+        run(std::string("UPDATE SONG SET ") + key + "=? WHERE song_id=?",
+            {value, id});
+      }
+      if (desired.at("artwork_path") != current.at("artwork_path"))
+        throw Failure("invalid_input");
+    } else if (desired.is_null()) {
+      run("DELETE FROM PLAYLIST WHERE playlist_id=?", {id});
+    } else {
+      auto name = desired.at("name").get<std::string>();
+      auto entries = desired.at("entries");
+      if (name.empty() || name.size() > 512 || !entries.is_array() ||
+          entries.size() > 10000)
+        throw Failure("invalid_input");
+      run("INSERT INTO PLAYLIST VALUES(?,?,?,?,?) ON CONFLICT(playlist_id) DO "
+          "UPDATE SET "
+          "name=excluded.name,description=excluded.description,updated_at="
+          "excluded.updated_at",
+          {id, name, desired.at("description"), now_ms(), now_ms()});
+      run("DELETE FROM PLAYLIST_ENTRY WHERE playlist_id=?", {id});
+      int position = 0;
+      for (auto entry : entries) {
+        song(entry.at("song_id"));
+        run("INSERT INTO PLAYLIST_ENTRY VALUES(?,?,?,?,?)",
+            {entry.at("entry_id"), id, entry.at("song_id"), position++,
+             entry.at("added_at")});
+      }
+    }
+    result = {{"accepted", true}, {"entity", editable(kind, id)}};
+    run("INSERT INTO SYNC_RECEIPT VALUES(?,?,?)", {op, hash, result.dump()});
+  });
+  return result;
 }
 } // namespace cta

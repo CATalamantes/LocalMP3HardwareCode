@@ -234,6 +234,15 @@ void LinuxPlatform::rollback() {
   }
 }
 Json LinuxPlatform::prepare_network(const Json &payload) {
+  auto client_id = payload.value("client_operation_id", std::string());
+  if (client_id.size() > 128 ||
+      (payload.contains("hidden") && !payload["hidden"].is_boolean()))
+    throw Failure("invalid_input");
+  if (!client_id.empty() && client_id == network_client_operation_ &&
+      !network_operation_.empty())
+    return {{"accepted", true},
+            {"operation_id", network_operation_},
+            {"deadline", pending_deadline_}};
   if (!pending_active_.empty() || !checkpoint_.empty() ||
       !staged_network_.is_null() || recovery_deadline_)
     throw Failure("unavailable");
@@ -268,6 +277,7 @@ Json LinuxPlatform::prepare_network(const Json &payload) {
                      g_variant_new("(^aouu)", devs, 90u, 2u))[0];
   pending_deadline_ = now_ms() + 90000;
   network_operation_ = identifier();
+  network_client_operation_ = client_id;
   network_phase_ = "prepared";
   network_error_.clear();
   staged_network_ = payload;
@@ -428,7 +438,9 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
                            ? "hotspot"
                            : "client";
       result["profile"] = settings["connection"].value("id", "");
+      result["profile_uuid"] = settings["connection"].value("uuid", "");
       auto bytes = settings["802-11-wireless"].value("ssid", Json::array());
+      result["ssid_bytes"] = bytes;
       std::string ssid;
       for (auto &b : bytes)
         ssid += char(b.get<int>());
@@ -457,6 +469,7 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
       }
     }
     result["operation"] = {{"id", network_operation_},
+                           {"client_operation_id", network_client_operation_},
                            {"phase", network_phase_},
                            {"deadline", pending_deadline_},
                            {"error", network_error_}};
@@ -512,8 +525,12 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
         profile = path;
       else if (!p.contains("uuid") && p.contains("ssid_bytes") &&
                settings["802-11-wireless"].value("mode", "") != "ap" &&
-               settings["802-11-wireless"]["ssid"] == p["ssid_bytes"])
+               settings["802-11-wireless"]["ssid"] == p["ssid_bytes"]) {
+        if (p.value("security", std::string("wpa-psk")) == "open" &&
+            settings.contains("802-11-wireless-security"))
+          continue;
         profile = path;
+      }
     }
     if (op == "wifiForget") {
       if (profile.empty())
@@ -608,9 +625,19 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
           for (gsize i = 0; i < g_variant_n_children(settings); ++i) {
             auto *item = g_variant_get_child_value(settings, i);
             auto *key = g_variant_get_child_value(item, 0);
-            if (std::string(g_variant_get_string(key, nullptr)) !=
-                "802-11-wireless-security")
+            auto section_name = std::string(g_variant_get_string(key, nullptr));
+            if (section_name == "802-11-wireless" && p.contains("hidden")) {
+              auto *values = g_variant_get_child_value(item, 1);
+              GVariantDict wireless;
+              g_variant_dict_init(&wireless, values);
+              g_variant_dict_insert(&wireless, "hidden", "b",
+                                    p.at("hidden").get<bool>());
+              g_variant_builder_add(&changed, "{s@a{sv}}", "802-11-wireless",
+                                    g_variant_dict_end(&wireless));
+              g_variant_unref(values);
+            } else if (section_name != "802-11-wireless-security") {
               g_variant_builder_add_value(&changed, item);
+            }
             g_variant_unref(key);
             g_variant_unref(item);
           }
@@ -618,6 +645,46 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
           add(credentials, "key-mgmt", g_variant_new_string(security.c_str()));
           add(credentials, "psk", g_variant_new_string(password.c_str()));
           section(changed, "802-11-wireless-security", credentials);
+          g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
+          call(bus_, NM, profile,
+               "org.freedesktop.NetworkManager.Settings.Connection", "Update2",
+               g_variant_new("(@a{sa{sv}}u@a{sv})",
+                             g_variant_builder_end(&changed), 2u,
+                             g_variant_builder_end(&options)));
+          g_variant_unref(settings);
+          g_variant_unref(reply);
+        }
+        if (p.contains("hidden") && !p.contains("password")) {
+          auto *reply =
+              dbus_call(bus_, NM, profile.c_str(),
+                        "org.freedesktop.NetworkManager.Settings.Connection",
+                        "GetSettings", nullptr);
+          auto *settings = g_variant_get_child_value(reply, 0);
+          if (!original_settings_) {
+            original_settings_ = g_variant_ref(settings);
+            original_profile_ = profile;
+          }
+          GVariantBuilder changed;
+          g_variant_builder_init(&changed, G_VARIANT_TYPE("a{sa{sv}}"));
+          for (gsize i = 0; i < g_variant_n_children(settings); ++i) {
+            auto *item = g_variant_get_child_value(settings, i);
+            auto *key = g_variant_get_child_value(item, 0);
+            if (std::string(g_variant_get_string(key, nullptr)) ==
+                "802-11-wireless") {
+              auto *values = g_variant_get_child_value(item, 1);
+              GVariantDict wireless;
+              g_variant_dict_init(&wireless, values);
+              g_variant_dict_insert(&wireless, "hidden", "b",
+                                    p.at("hidden").get<bool>());
+              g_variant_builder_add(&changed, "{s@a{sv}}", "802-11-wireless",
+                                    g_variant_dict_end(&wireless));
+              g_variant_unref(values);
+            } else
+              g_variant_builder_add_value(&changed, item);
+            g_variant_unref(key);
+            g_variant_unref(item);
+          }
+          GVariantBuilder options;
           g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
           call(bus_, NM, profile,
                "org.freedesktop.NetworkManager.Settings.Connection", "Update2",
@@ -650,6 +717,7 @@ Json LinuxPlatform::command(const std::string &op, const Json &p) {
         add(fields, "ssid",
             g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, ssid.data(),
                                       ssid.size(), 1));
+        add(fields, "hidden", g_variant_new_boolean(p.value("hidden", false)));
         section(all, "802-11-wireless", fields);
         if (security != "open") {
           auto password = p.at("password").get<std::string>();

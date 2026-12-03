@@ -25,6 +25,9 @@ public:
   int open_song(const std::string &id);
   Json remove(const std::string &id);
   Json mutate(const std::string &operation, const Json &payload);
+  Json editable(const std::string &kind, const std::string &id);
+  Json sync_apply(const Json &payload);
+  Json receipt(const Json &payload);
   void normalize(const std::string &playlist);
   const fs::path &artwork_directory() const { return artwork_directory_; }
 };

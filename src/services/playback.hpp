@@ -1,4 +1,5 @@
 #pragma once
+#include "listening_clock.hpp"
 #include "models/types.hpp"
 #include <gst/gst.h>
 namespace cta {
@@ -11,6 +12,7 @@ public:
   virtual void volume(double value) = 0;
   virtual Json snapshot() = 0;
   virtual bool tick() = 0;
+  virtual ListeningSample activity() { return {}; }
 };
 class GstAudio final : public AudioEngine {
   GstElement *player_ = nullptr;
@@ -19,6 +21,7 @@ class GstAudio final : public AudioEngine {
   bool intent_ = false;
   std::string phase_ = "idle", error_;
   double volume_ = 1;
+  ListeningClock listening_;
 
 public:
   explicit GstAudio(const std::string &sink = "pipewiresink");
@@ -28,6 +31,7 @@ public:
   void seek(int64_t position) override;
   void volume(double value) override;
   Json snapshot() override;
+  ListeningSample activity() override { return listening_.sample(); }
   bool tick() override;
 };
 } // namespace cta

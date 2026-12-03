@@ -4,8 +4,10 @@
 
 #include <unistd.h>
 namespace cta {
-Device::Device(Library &l, AudioEngine &a, std::string id, LinuxPlatform *p)
-    : library_(l), audio_(a), platform_(p), id_(std::move(id)) {
+Device::Device(Library &l, AudioEngine &a, std::string id, LinuxPlatform *p,
+               std::function<int64_t()> history_clock)
+    : library_(l), audio_(a), platform_(p), id_(std::move(id)),
+      history_clock_(std::move(history_clock)) {
   try {
     artwork_ = std::make_unique<Artwork>(
         library_.artwork_directory(),
@@ -14,7 +16,7 @@ Device::Device(Library &l, AudioEngine &a, std::string id, LinuxPlatform *p)
           return library_.song(song);
         },
         [this](const std::string &id, const Json &expected,
-               const Json &reference) {
+               const Json &reference, const Json &request) {
           std::lock_guard guard(mutex_);
           Json song;
           library_.transaction([&] {
@@ -24,6 +26,17 @@ Device::Device(Library &l, AudioEngine &a, std::string id, LinuxPlatform *p)
             library_.run("UPDATE SONG SET artwork_path=? WHERE song_id=?",
                          {reference, id});
             song["artwork_path"] = reference;
+            song["file_path"] = "device:///" + id;
+            if (request.contains("operation_id")) {
+              Json result = {{"accepted", true}, {"song", song}};
+              library_.run(
+                  "INSERT INTO SYNC_RECEIPT VALUES(?,?,?)",
+                  {request.at("operation_id"),
+                   sha256(std::string(reference.is_null() ? "artworkRemove:"
+                                                          : "artworkCommit:") +
+                          request.dump()),
+                   result.dump()});
+            }
           });
           song["file_path"] = "device:///" + id;
           return song;
@@ -41,6 +54,68 @@ Device::Device(Library &l, AudioEngine &a, std::string id, LinuxPlatform *p)
     // Artwork capabilities stay absent until storage is repaired and restarted.
   }
 }
+Device::~Device() {
+  try {
+    std::lock_guard guard(mutex_);
+    account_listening(true);
+  } catch (...) {
+  }
+}
+void Device::account_listening(bool force) {
+  auto sample = audio_.activity();
+  auto delta = sample.elapsed_ns >= last_audio_ns_
+                   ? sample.elapsed_ns - last_audio_ns_
+                   : 0;
+  last_audio_ns_ = sample.elapsed_ns;
+  if (history_id_.empty() && delta > 0 && index_ >= 0) {
+    history_id_ = identifier();
+    history_song_ = queue_[index_]["song_id"].get<std::string>();
+    history_start_ =
+        std::max<int64_t>(0, sample.heard_at_ms - int64_t(delta / 1000000));
+    listened_ns_ = 0;
+    saved_listened_ms_ = -1;
+    saved_counted_ = false;
+  }
+  if (history_id_.empty())
+    return;
+  listened_ns_ += delta;
+  auto duration = audio_.snapshot().value("duration_ms", Json(nullptr));
+  uint64_t threshold = 30000000000ULL;
+  if (duration.is_number_integer() && duration.get<int64_t>() > 0 &&
+      duration.get<int64_t>() < 60000)
+    threshold = std::min<uint64_t>(
+        threshold, uint64_t(duration.get<int64_t>()) * 500000ULL);
+  bool counted = saved_counted_ || listened_ns_ >= threshold;
+  int64_t milliseconds = int64_t(listened_ns_ / 1000000);
+  if ((milliseconds != saved_listened_ms_ || counted != saved_counted_) &&
+      (force || counted != saved_counted_ ||
+       history_clock_() - last_history_write_ >= 5000)) {
+    // A file may have been removed through the existing explicit deletion flow.
+    if (library_
+            .query("SELECT song_id FROM SONG WHERE song_id=?", {history_song_})
+            .empty()) {
+      history_id_.clear();
+      return;
+    }
+    library_.run("INSERT INTO LISTENING_HISTORY VALUES(?,?,?,?,?,?) ON "
+                 "CONFLICT(history_id) DO UPDATE SET "
+                 "ended_at=excluded.ended_at,listened_ms=excluded.listened_ms,"
+                 "counted_play=excluded.counted_play",
+                 {history_id_, history_song_, history_start_,
+                  std::max(history_start_, sample.heard_at_ms), milliseconds,
+                  counted});
+    saved_listened_ms_ = milliseconds;
+    saved_counted_ = counted;
+    last_history_write_ = history_clock_();
+    ++history_revision_;
+  }
+}
+void Device::finish_listening() {
+  account_listening(true);
+  history_id_.clear();
+  history_song_.clear();
+  listened_ns_ = 0;
+}
 Json Device::capabilities(bool ble) {
   Json names = {"revokeTrust", "status",   "capabilities", "playbackState",
                 "play",        "pause",    "resume",       "stop",
@@ -49,7 +124,7 @@ Json Device::capabilities(bool ble) {
     for (const char *n :
          {"library", "scanLibrary", "setQueue", "selectQueue", "queueInsert",
           "queueRemove", "queueMove", "removeFile", "saveSong", "savePlaylist",
-          "deletePlaylist"})
+          "deletePlaylist", "syncApply", "syncReceipt"})
       names.push_back(n);
   if (!ble && artwork_)
     for (const char *n : {"artworkBegin", "artworkChunk", "artworkCommit",
@@ -79,7 +154,8 @@ Json Device::playback(bool compact) {
       current["file_path"] =
           "device:///" + current["song_id"].get<std::string>();
       current["lyrics_text"] = nullptr;
-      if (compact) current["artwork_path"] = nullptr;
+      if (compact)
+        current["artwork_path"] = nullptr;
       state["current_song"] = current;
     }
   }
@@ -95,13 +171,19 @@ void Device::select(int index, bool play) {
     throw Failure("invalid_input");
   auto id = queue_[index]["song_id"].get<std::string>();
   int fd = library_.open_song(id);
+  finish_listening();
   index_ = index;
   audio_.load(fd, play);
+  last_audio_ns_ = audio_.activity().elapsed_ns;
 }
 Json Device::dispatch(const std::string &op, const Json &p, bool ble) {
   auto available = capabilities(ble)["operations"];
   if (std::find(available.begin(), available.end(), op) == available.end())
     throw Failure("unsupported");
+  const bool boundary = op == "pause" || op == "stop" || op == "seek" ||
+                        op == "setQueue" || op == "next" || op == "previous" ||
+                        op == "play" || op == "selectQueue";
+  account_listening(boundary);
   if (op == "status")
     return {{"device_id", id_},
             {"firmware_version", "0.1.0"},
@@ -110,6 +192,10 @@ Json Device::dispatch(const std::string &op, const Json &p, bool ble) {
     return capabilities(ble);
   if (op == "playbackState")
     return playback(ble);
+  if (op == "syncApply")
+    return library_.sync_apply(p);
+  if (op == "syncReceipt")
+    return library_.receipt(p);
   if (op == "library")
     return library_.snapshot();
   if (op == "scanLibrary") {
@@ -130,6 +216,7 @@ Json Device::dispatch(const std::string &op, const Json &p, bool ble) {
                              {"manual", false}});
     }
     audio_.state("stop");
+    finish_listening();
     queue_ = replacement;
     index_ = -1;
     ++revision_;
@@ -150,14 +237,14 @@ Json Device::dispatch(const std::string &op, const Json &p, bool ble) {
     } else {
       target = p.at("index");
     }
-    select(target,
-           p.value("play", audio_.snapshot()["phase"] == "playing"));
+    select(target, p.value("play", audio_.snapshot()["phase"] == "playing"));
     return playback();
   }
   if (op == "play") {
     if (p.contains("song_id")) {
       auto id = p.at("song_id");
       library_.song(id);
+      finish_listening();
       queue_ = Json::array({{{"song_id", id},
                              {"occurrence_id", identifier()},
                              {"manual", false}}});
@@ -190,9 +277,9 @@ Json Device::dispatch(const std::string &op, const Json &p, bool ble) {
     int target = index_ + 1;
     if (!p.value("next", false))
       target = int(queue_.size());
-    queue_.insert(
-        queue_.begin() + target,
-        Json{{"song_id", id}, {"occurrence_id", identifier()}, {"manual", true}});
+    queue_.insert(queue_.begin() + target, Json{{"song_id", id},
+                                                {"occurrence_id", identifier()},
+                                                {"manual", true}});
     ++revision_;
     if (index_ < 0)
       select(0, false);
@@ -220,8 +307,10 @@ Json Device::dispatch(const std::string &op, const Json &p, bool ble) {
     std::string selected =
         index_ < 0 ? "" : queue_[index_]["occurrence_id"].get<std::string>();
     bool playingDeleted = index_ >= 0 && queue_[index_]["song_id"] == id;
-    if (playingDeleted)
+    if (playingDeleted) {
       audio_.state("stop");
+      finish_listening();
+    }
     Json result;
     try {
       result = library_.remove(id);
@@ -266,8 +355,27 @@ Json Device::request(const Json &req, bool ble,
       throw Failure("invalid_input");
     const auto operation = req.at("operation").get<std::string>();
     if (Artwork::operation(operation)) {
-      if (ble) throw Failure("unsupported");
-      if (!artwork_) throw Failure("unavailable");
+      if (ble)
+        throw Failure("unsupported");
+      if (!artwork_)
+        throw Failure("unavailable");
+      if (req.at("payload").contains("operation_id")) {
+        auto id = req.at("payload").at("operation_id").get<std::string>();
+        if ((operation != "artworkCommit" && operation != "artworkRemove") ||
+            id.empty() || id.size() > 128)
+          throw Failure("invalid_input");
+        std::lock_guard receipt_guard(mutex_);
+        auto old = library_.query(
+            "SELECT request_hash,result FROM SYNC_RECEIPT WHERE operation_id=?",
+            Json::array({req.at("payload").at("operation_id")}));
+        if (!old.empty()) {
+          if (old[0]["request_hash"] !=
+              sha256(operation + ":" + req.at("payload").dump()))
+            throw Failure("invalid_input");
+          response["result"] = Json::parse(old[0]["result"].get<std::string>());
+          return response;
+        }
+      }
       response["result"] = artwork_->request(operation, req.at("payload"));
       return response;
     }
@@ -294,7 +402,10 @@ Json Device::request(const Json &req, bool ble,
 }
 Json Device::events() {
   std::lock_guard guard(mutex_);
-  return {{"device_id", id_}, {"playback", playback()}};
+  return {{"device_id", id_},
+          {"history_revision", history_revision_},
+          {"network", network_},
+          {"playback", playback()}};
 }
 void Device::tick() {
   std::unique_lock guard(mutex_, std::try_to_lock);
@@ -304,11 +415,18 @@ void Device::tick() {
   if (platform_ && now_ms() - lastNetworkPoll > 1000) {
     lastNetworkPoll = now_ms();
     try {
-      platform_->command("wifiStatus", Json::object());
+      auto status = platform_->command("wifiStatus", Json::object());
+      network_ = {{"available", true},
+                  {"state", status.value("state", Json(nullptr))},
+                  {"ssid", status.value("ssid", Json(nullptr))},
+                  {"mode", status.value("mode", Json(nullptr))}};
     } catch (const Failure &) {
+      network_ = {{"available", false}};
     }
   }
-  if (audio_.tick() && index_ >= 0 && index_ + 1 < int(queue_.size())) {
+  bool ended = audio_.tick();
+  account_listening(ended);
+  if (ended && index_ >= 0 && index_ + 1 < int(queue_.size())) {
     try {
       select(index_ + 1, true);
     } catch (const Failure &) {
