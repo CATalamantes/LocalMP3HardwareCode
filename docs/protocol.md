@@ -82,8 +82,32 @@ BLE supports status, basic playback, Wi-Fi operations, audio settings and revoca
 
 Use the existing four tables and foreign keys. The app transactionally replaces its device cache after receiving and validating a consistent snapshot. Device files use private Linux paths; cache songs use `device:///<song_id>`. Preserve all IDs and duplicate playlist occurrences. Never copy a live SQLite file or upload laptop records.
 
-All music/playlist mutations commit on the device, followed by a full cache refresh. Disconnected changes are rejected; there is no offline merge or distributed conflict resolver. Existing history is synchronized; new listening-history collection is deferred.
+Music/playlist mutations commit on the device, followed by a full cache refresh; artwork uses confirmed song receipts as described below. Disconnected changes are rejected; there is no offline merge or distributed conflict resolver. Existing history is synchronized; new listening-history collection is deferred.
 
 Deletion stages the file under `.cta-delete/<song_id>`, commits cascades/order normalization, then permanently unlinks the staged file. Startup restores staged files still represented in SONG and finishes unlinking files whose deletion committed. A failed final unlink produces `cleanup_pending`; the app refreshes its cache and reports incomplete physical cleanup. Music scanning excludes staging and symlinks.
 
 Queue and current playback remain in the backend process when the app disconnects. Backend restart starts idle. Supported runtime codecs determine MP3/WAV playback; decoder/audio-output failures are exposed, not reported as successful playback.
+
+
+## Song artwork (Increment 2)
+
+Artwork operations use the existing authenticated `/v1/commands` Wi-Fi endpoint and protocol version 1. They are not available over BLE. They are advertised only when private artwork storage initializes successfully; failed artwork initialization leaves ordinary playback available. Existing request-body limits and TLS/authentication checks are unchanged.
+
+| Operation | Payload | Result |
+| --- | --- | --- |
+| `artworkBegin` | `song_id`, positive `size` up to 5 MiB, lowercase hex `sha256`, `expected_artwork_path` (string or null) | `upload_id`, reserved `artwork_path`, `chunk_size` = 65536 |
+| `artworkChunk` | `upload_id`, sequential byte `offset`, canonical `data_base64` containing 1?65536 decoded bytes | `accepted: true`, next byte `offset` |
+| `artworkCommit` | `upload_id` | `accepted: true`, confirmed `song` with `device:///` audio reference |
+| `artworkAbort` | `upload_id` | `accepted: true`; safe if already absent; never removes committed images |
+| `artworkRead` | `artwork_id` (32 lowercase hex characters), byte `offset` (defaults to 0) | `offset`, total `size`, up to 65536 bytes in `data_base64`; offset 0 also returns `sha256` |
+| `artworkRemove` | `song_id`, `expected_artwork_path` | `accepted: true`, confirmed `song` with null artwork |
+
+`SONG.artwork_path` stores `artwork:///` followed by a generated 32-character ID, or null for the existing default artwork. Image files live under `artwork/` beside the configured SQLite database, outside the music directory. Images are immutable PNG/JPEG byte streams stored as private `.image` files. No audio tags or original audio files are edited. Schema version and the four tables remain unchanged.
+
+The backend permits two staged uploads, expires inactive staging after ten minutes when the next artwork request arrives, and removes abandoned staging at startup. Commits verify complete byte count, SHA-256, PNG/JPEG signatures and header dimensions (1?4096 each), and successful GStreamer decoding within five seconds. Validation runs outside the playback/database lock. The image file and containing directory are synced before the database reference commits. A failed update preserves the previous reference; unreferenced images are collected after successful writes/removal and on startup.
+
+Begin and removal require the caller's expected current reference; commit rechecks that reference in a database transaction. Changed references, invalid bytes/offsets/IDs/checksums, and incomplete/expired uploads are rejected. Decoder absence returns `unsupported`; storage failures return `unavailable`. Cleanup after a committed write is best-effort so a cleanup failure does not turn a confirmed save into a reported failure.
+
+Readers may fetch only generated images still referenced by a song. Files are opened without following symlinks; requests never accept a filesystem path. Flutter caches fully downloaded and validated images under the same immutable ID. A lost commit/removal response is reconciled through the existing library snapshot and reserved reference, never by replaying the mutation. Cache failures produce a warning after a confirmed hardware save. A delayed older library snapshot cannot overwrite a subsequently confirmed song receipt.
+
+No new real-time statistics collection or queue behavior is introduced. Reconnect synchronizes existing metadata, and existing view-refresh orchestration updates artwork in library, playback, queue, and statistics presentations. Browser hardware access and platform scaffolding are unchanged.

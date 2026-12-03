@@ -1,6 +1,8 @@
 #pragma once
 #include "services/library.hpp"
 #include "services/playback.hpp"
+#include "services/artwork.hpp"
+#include <memory>
 #include <functional>
 #include <mutex>
 namespace cta {
@@ -15,6 +17,7 @@ class Device {
   int revision_ = 0;
   uint64_t state_sequence_ = 0;
   std::mutex mutex_;
+  std::unique_ptr<Artwork> artwork_;
   Json playback(bool compact = false);
   void select(int index, bool play);
   Json dispatch(const std::string &operation, const Json &payload, bool ble);

@@ -5,7 +5,42 @@
 #include <unistd.h>
 namespace cta {
 Device::Device(Library &l, AudioEngine &a, std::string id, LinuxPlatform *p)
-    : library_(l), audio_(a), platform_(p), id_(std::move(id)) {}
+    : library_(l), audio_(a), platform_(p), id_(std::move(id)) {
+  try {
+    artwork_ = std::make_unique<Artwork>(
+        library_.artwork_directory(),
+        [this](const std::string &song) {
+          std::lock_guard guard(mutex_);
+          return library_.song(song);
+        },
+        [this](const std::string &id, const Json &expected,
+               const Json &reference) {
+          std::lock_guard guard(mutex_);
+          Json song;
+          library_.transaction([&] {
+            song = library_.song(id);
+            if (song["artwork_path"] != expected)
+              throw Failure("invalid_input");
+            library_.run("UPDATE SONG SET artwork_path=? WHERE song_id=?",
+                         {reference, id});
+            song["artwork_path"] = reference;
+          });
+          song["file_path"] = "device:///" + id;
+          return song;
+        },
+        [this](const std::string &reference) {
+          std::lock_guard guard(mutex_);
+          return !library_
+                      .query("SELECT song_id FROM SONG WHERE artwork_path=? "
+                             "LIMIT 1",
+                             {reference})
+                      .empty();
+        });
+  } catch (const std::exception &) {
+    // An unavailable artwork directory must not prevent existing audio use.
+    // Artwork capabilities stay absent until storage is repaired and restarted.
+  }
+}
 Json Device::capabilities(bool ble) {
   Json names = {"revokeTrust", "status",   "capabilities", "playbackState",
                 "play",        "pause",    "resume",       "stop",
@@ -15,6 +50,10 @@ Json Device::capabilities(bool ble) {
          {"library", "scanLibrary", "setQueue", "selectQueue", "queueInsert",
           "queueRemove", "queueMove", "removeFile", "saveSong", "savePlaylist",
           "deletePlaylist"})
+      names.push_back(n);
+  if (!ble && artwork_)
+    for (const char *n : {"artworkBegin", "artworkChunk", "artworkCommit",
+                          "artworkAbort", "artworkRead", "artworkRemove"})
       names.push_back(n);
   if (platform_)
     for (const char *n :
@@ -40,7 +79,7 @@ Json Device::playback(bool compact) {
       current["file_path"] =
           "device:///" + current["song_id"].get<std::string>();
       current["lyrics_text"] = nullptr;
-      current["artwork_path"] = nullptr;
+      if (compact) current["artwork_path"] = nullptr;
       state["current_song"] = current;
     }
   }
@@ -214,7 +253,7 @@ Json Device::dispatch(const std::string &op, const Json &p, bool ble) {
 }
 Json Device::request(const Json &req, bool ble,
                      std::function<void(bool)> *response_complete) {
-  std::lock_guard guard(mutex_);
+  std::unique_lock guard(mutex_, std::defer_lock);
   Json response = {{"protocol_version", 1},
                    {"request_id", req.is_object()
                                       ? req.value("request_id", Json(nullptr))
@@ -225,6 +264,14 @@ Json Device::request(const Json &req, bool ble,
         req["request_id"].get<std::string>().empty() ||
         !req.at("payload").is_object())
       throw Failure("invalid_input");
+    const auto operation = req.at("operation").get<std::string>();
+    if (Artwork::operation(operation)) {
+      if (ble) throw Failure("unsupported");
+      if (!artwork_) throw Failure("unavailable");
+      response["result"] = artwork_->request(operation, req.at("payload"));
+      return response;
+    }
+    guard.lock();
     if (response_complete && platform_ &&
         req.at("operation") == "wifiConnect") {
       response["result"] = platform_->prepare_network(req.at("payload"));
@@ -240,6 +287,8 @@ Json Device::request(const Json &req, bool ble,
     response["error"] = {{"code", e.code}};
   } catch (const Json::exception &) {
     response["error"] = {{"code", "invalid_input"}};
+  } catch (const std::exception &) {
+    response["error"] = {{"code", "unavailable"}};
   }
   return response;
 }

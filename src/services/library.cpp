@@ -121,7 +121,8 @@ void Library::exec(const std::string &sql) {
     throw Failure("unavailable");
 }
 Library::Library(const fs::path &database, const fs::path &root)
-    : root_(fs::canonical(root)) {
+    : root_(fs::canonical(root)),
+      artwork_directory_(fs::absolute(database).parent_path() / "artwork") {
   root_fd_ = open(root_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   if (root_fd_ < 0)
     throw Failure("forbidden");

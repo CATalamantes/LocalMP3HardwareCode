@@ -6,6 +6,7 @@ namespace cta {
 class Library {
   sqlite3 *db_ = nullptr;
   fs::path root_;
+  fs::path artwork_directory_;
   int root_fd_ = -1, staging_fd_ = -1;
   void exec(const std::string &sql);
   void recover();
@@ -25,5 +26,6 @@ public:
   Json remove(const std::string &id);
   Json mutate(const std::string &operation, const Json &payload);
   void normalize(const std::string &playlist);
+  const fs::path &artwork_directory() const { return artwork_directory_; }
 };
 } // namespace cta
